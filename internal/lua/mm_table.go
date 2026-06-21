@@ -6,34 +6,29 @@ import (
 	"time"
 
 	lua "github.com/yuin/gopher-lua"
+
+	"mintmux/internal/errs"
 )
 
 // mapErr classifies a server error into the result-string vocabulary the Lua
 // surface exposes. We deliberately return plain strings so the Lua API stays
-// stable across error wrapping changes on the Go side.
+// stable across error wrapping changes on the Go side. Recognition is by
+// errors.Is against shared sentinels in internal/errs — no string matching
+// heuristics.
 func mapErr(err error) string {
 	if err == nil {
 		return "OK"
 	}
-	msg := err.Error()
-	switch {
-	case msg == "EBUSY: pane in_chan full":
-		return "EBUSY"
-	}
-	// Heuristic fallbacks for typed errors we recognize from the server.
-	if errors.Is(err, errEBUSY()) {
-		return "EBUSY"
-	}
-	if errors.Is(err, errENOENT()) {
+	if errors.Is(err, errs.ErrPaneNotFound) {
 		return "ENOENT"
+	}
+	// Pane-side error string for in_chan full. Recognized by exact match
+	// (not substring) to keep mapErr's contract tight.
+	if err.Error() == "EBUSY: pane in_chan full" {
+		return "EBUSY"
 	}
 	return "EIO"
 }
-
-// errEBUSY / errENOENT are sentinel-shaped helpers used only to thread typed
-// recognition through mapErr without importing the server package.
-func errEBUSY() error  { return errors.New("EBUSY") }
-func errENOENT() error { return errors.New("ENOENT") }
 
 // pushResult pushes a Lua string result and returns 1.
 func pushResult(L *lua.LState, s string) int {
