@@ -1,9 +1,11 @@
 package server
 
 import (
+	"errors"
 	"fmt"
 	"os"
 
+	"mintmux/internal/errs"
 	"mintmux/internal/pane"
 	"mintmux/internal/proto"
 )
@@ -116,52 +118,49 @@ func dispatch(c *Client, cmd *proto.Cmd) {
 		c.ack(cmd, proto.ResultOK)
 
 	case "send":
-		p, ok := s.paneByID(cmd.Pane)
-		if !ok {
-			c.ack(cmd, proto.ResultENOENT)
-			return
-		}
 		seq := c.nextSeq.Add(1)
-		err := p.Send(pane.Send{
+		ok, err := s.applyPane(cmd.Pane, pane.Send{
 			Kind: "send",
 			From: c.ID,
 			Seq:  seq,
 			Data: cmd.Data,
 		})
-		if err != nil {
+		if !ok {
+			if errors.Is(err, errs.ErrPaneNotFound) {
+				c.ack(cmd, proto.ResultENOENT)
+				return
+			}
 			c.ack(cmd, proto.ResultEBUSY)
 			return
 		}
 		c.ack(cmd, proto.ResultOK)
 
 	case "resize":
-		p, ok := s.paneByID(cmd.Pane)
-		if !ok {
-			c.ack(cmd, proto.ResultENOENT)
-			return
-		}
-		err := p.Send(pane.Send{
+		ok, err := s.applyPane(cmd.Pane, pane.Send{
 			Kind: "resize",
 			Cols: cmd.Cols,
 			Rows: cmd.Rows,
 		})
-		if err != nil {
+		if !ok {
+			if errors.Is(err, errs.ErrPaneNotFound) {
+				c.ack(cmd, proto.ResultENOENT)
+				return
+			}
 			c.ack(cmd, proto.ResultEBUSY)
 			return
 		}
 		c.ack(cmd, proto.ResultOK)
 
 	case "signal":
-		p, ok := s.paneByID(cmd.Pane)
-		if !ok {
-			c.ack(cmd, proto.ResultENOENT)
-			return
-		}
-		err := p.Send(pane.Send{
+		ok, err := s.applyPane(cmd.Pane, pane.Send{
 			Kind: "signal",
 			Sig:  cmd.Sig,
 		})
-		if err != nil {
+		if !ok {
+			if errors.Is(err, errs.ErrPaneNotFound) {
+				c.ack(cmd, proto.ResultENOENT)
+				return
+			}
 			c.ack(cmd, proto.ResultEBUSY)
 			return
 		}
