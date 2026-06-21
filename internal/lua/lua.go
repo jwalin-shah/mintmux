@@ -43,6 +43,11 @@ type Runtime struct {
 	nextCb    atomic.Uint64
 	closed    atomic.Bool
 	closeOnce sync.Once
+	// dispatchWg counts in-flight Dispatch producers (forwarders calling
+	// rt.Dispatch from goroutines other than Run). Close blocks on this
+	// WaitGroup before closing cbCh, which prevents the race where a
+	// forwarder is mid-chansend when Close runs.
+	dispatchWg sync.WaitGroup
 }
 
 // callbackEntry is a registered on_event handler. A nil LFunction means the
@@ -151,7 +156,16 @@ func (r *Runtime) LookupGlobal(name string) lua.LValue {
 // it increments LuaCallbackDropped and returns — I6 isolation requires that a
 // slow or wedged Lua script never stall the producer. Always increments a
 // counter so AX-009/AX-010 wiring is provable.
+//
+// dispatchWg + closed store serve as a happens-before barrier for Close:
+// a forwarder calling Dispatch must Add/Done around its chansend so Close
+// can wait for any in-flight producer to exit before closing cbCh.
 func (r *Runtime) Dispatch(ev *CallbackMsg) {
+	if r.closed.Load() {
+		return
+	}
+	r.dispatchWg.Add(1)
+	defer r.dispatchWg.Done()
 	if r.closed.Load() {
 		return
 	}
@@ -257,9 +271,20 @@ func (r *Runtime) dispatchOne(ev *CallbackMsg) {
 }
 
 // Close releases the LState and shuts down the callback channel. Idempotent
-// via sync.Once (AX-005).
+// via sync.Once (AX-005). Ordering: wait for in-flight Dispatch producers,
+// set the closed flag, drain Run, then close the LState.
+//
+// Why dispatchWg.Wait first: forwardLua (or any external producer) calls
+// rt.Dispatch under dispatchWg.Add/Done. If Close raced with a chansend,
+// the producer would be sending on a closed channel by the time its
+// WaitGroup counter is incremented — channel-close semantics make the
+// closed channel observable to receivers via Run(), but the producer's
+// chansend itself does not return cleanly. Waiting on dispatchWg forces
+// every producer to observe closed.Store(true) on its next iteration
+// (the second closed-check in Dispatch) and exit before we touch cbCh.
 func (r *Runtime) Close() {
 	r.closeOnce.Do(func() {
+		r.dispatchWg.Wait()
 		r.closed.Store(true)
 		close(r.cbCh)
 		r.mu.Lock()
@@ -268,4 +293,11 @@ func (r *Runtime) Close() {
 		}
 		r.mu.Unlock()
 	})
+}
+
+// IsClosed reports whether Close has run. Kept for symmetry with the
+// forwarder-side guard in forwardLua; the actual race-safety now lives
+// in dispatchWg + the double-check in Dispatch.
+func (r *Runtime) IsClosed() bool {
+	return r.closed.Load()
 }
