@@ -66,6 +66,7 @@ type Sub struct {
 type Pane struct {
 	ID       uint64
 	Session  string
+	Command  string // original cfg.Command, retained for ListPanes / Lua introspection
 	cmd      *exec.Cmd
 	pty      *os.File // master fd
 	inChan   chan Send
@@ -144,6 +145,7 @@ func Spawn(cfg Config) (*Pane, error) {
 	p := &Pane{
 		ID:       cfg.ID,
 		Session:  cfg.Session,
+		Command:  cfg.Command,
 		cmd:      cmd,
 		pty:      master,
 		inChan:   make(chan Send, InChanCap),
