@@ -1,0 +1,268 @@
+// Package server implements the mintmux server: a goroutine-based
+// multiplexer over a Unix domain socket. Clients connect, subscribe to
+// panes, send bytes, and receive pane output as events.
+//
+// Invariants satisfied (from docs/tensor-equation.md):
+//
+//	I1: a client's outBuf only ever receives events from panes in c.subs.
+//	I6: control-plane (ctrlIn) and data-plane (outBuf) are separate channels;
+//	    a slow data consumer cannot stall dispatch.
+package server
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"sync"
+	"sync/atomic"
+
+	"mintmux/internal/metrics"
+	"mintmux/internal/pane"
+)
+
+// Server is the mintmux multiplexer. Owns sessions, panes, and clients.
+type Server struct {
+	Sock string
+
+	Sessions map[string]*Session
+	panes    map[uint64]*pane.Pane
+	clients  map[uint64]*Client
+
+	Counters *metrics.Counters
+
+	nextPane    atomic.Uint64
+	nextClient  atomic.Uint64
+	nextSession atomic.Uint64
+
+	listener net.Listener
+
+	closed    atomic.Bool
+	closeOnce sync.Once
+
+	mu        sync.RWMutex // protects Sessions, panes, clients
+	clientsWg sync.WaitGroup
+}
+
+// New constructs a Server. Call Listen before Serve.
+func New(sockPath string, c *metrics.Counters) *Server {
+	if c == nil {
+		c = metrics.New()
+	}
+	return &Server{
+		Sock:     sockPath,
+		Sessions: map[string]*Session{},
+		panes:    map[uint64]*pane.Pane{},
+		clients:  map[uint64]*Client{},
+		Counters: c,
+	}
+}
+
+// Listen binds the Unix socket. Permissions are 0600 so only the owning
+// user can connect (mandatory for credential-bearing multiplexers).
+func (s *Server) Listen(ctx context.Context) error {
+	if s.listener != nil {
+		return errors.New("server: already listening")
+	}
+	ln, err := net.Listen("unix", s.Sock)
+	if err != nil {
+		return fmt.Errorf("listen unix %q: %w", s.Sock, err)
+	}
+	if err := os.Chmod(s.Sock, 0o600); err != nil {
+		_ = ln.Close()
+		return fmt.Errorf("chmod socket: %w", err)
+	}
+	s.listener = ln
+	return nil
+}
+
+// Serve accepts connections until ctx is canceled or the listener is
+// closed. Each accepted connection is handled in its own goroutine.
+func (s *Server) Serve(ctx context.Context) error {
+	if s.listener == nil {
+		return errors.New("server: not listening")
+	}
+
+	// Close the listener when ctx is done. Serve's accept loop will then
+	// unblock with an error and we return cleanly.
+	go func() {
+		<-ctx.Done()
+		s.closeListener()
+	}()
+
+	for {
+		conn, err := s.listener.Accept()
+		if err != nil {
+			if s.closed.Load() {
+				return nil
+			}
+			var ne net.Error
+			if errors.As(err, &ne) && ne.Timeout() {
+				continue
+			}
+			return fmt.Errorf("accept: %w", err)
+		}
+		s.clientsWg.Add(1)
+		go func() {
+			defer s.clientsWg.Done()
+			s.handleConn(conn)
+		}()
+	}
+}
+
+// Close terminates the server. Safe to call multiple times — sync.Once
+// (AX-005). Closes the listener, all clients, and all panes in order.
+func (s *Server) Close() {
+	s.closeOnce.Do(func() {
+		s.closed.Store(true)
+		s.closeListener()
+
+		// Snapshot clients under lock, then close them without holding it.
+		s.mu.RLock()
+		clients := make([]*Client, 0, len(s.clients))
+		for _, c := range s.clients {
+			clients = append(clients, c)
+		}
+		s.mu.RUnlock()
+		for _, c := range clients {
+			c.Close()
+		}
+
+		// Wait for handleConn goroutines to drain.
+		s.clientsWg.Wait()
+
+		// Snapshot panes under lock, then close without holding it.
+		s.mu.RLock()
+		panes := make([]*pane.Pane, 0, len(s.panes))
+		for _, p := range s.panes {
+			panes = append(panes, p)
+		}
+		s.mu.RUnlock()
+		for _, p := range panes {
+			p.Close()
+		}
+	})
+}
+
+// Shutdown is a context-aware wrapper around Close. Returns nil if ctx is
+// cancelled or closes gracefully before the deadline; Close itself is
+// sync.Once so callers can mix Shutdown + Close freely.
+func (s *Server) Shutdown(ctx context.Context) error {
+	done := make(chan struct{})
+	go func() {
+		s.Close()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (s *Server) closeListener() {
+	if s.listener != nil {
+		_ = s.listener.Close()
+		s.listener = nil
+	}
+}
+
+func (s *Server) handleConn(conn net.Conn) {
+	c := newClient(s, conn)
+	s.registerClient(c)
+	defer s.unregisterClient(c)
+	c.Run()
+}
+
+// registerClient / unregisterClient manage s.clients under s.mu.
+
+func (s *Server) registerClient(c *Client) {
+	s.mu.Lock()
+	s.clients[c.ID] = c
+	s.mu.Unlock()
+}
+
+func (s *Server) unregisterClient(c *Client) {
+	s.mu.Lock()
+	delete(s.clients, c.ID)
+	s.mu.Unlock()
+}
+
+// registerSession / unregisterSession manage s.Sessions under s.mu.
+
+func (s *Server) registerSession(sess *Session) {
+	s.mu.Lock()
+	s.Sessions[sess.Name] = sess
+	s.mu.Unlock()
+}
+
+func (s *Server) unregisterSession(name string) {
+	s.mu.Lock()
+	delete(s.Sessions, name)
+	s.mu.Unlock()
+}
+
+// registerPane / unregisterPane manage s.panes under s.mu.
+
+func (s *Server) registerPane(p *pane.Pane) {
+	s.mu.Lock()
+	s.panes[p.ID] = p
+	s.mu.Unlock()
+}
+
+func (s *Server) unregisterPane(id uint64) {
+	s.mu.Lock()
+	delete(s.panes, id)
+	s.mu.Unlock()
+}
+
+// paneByID looks up a pane. Returns (pane, true) on hit.
+func (s *Server) paneByID(id uint64) (*pane.Pane, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	p, ok := s.panes[id]
+	return p, ok
+}
+
+// sessionByName looks up a session. Returns (session, true) on hit.
+func (s *Server) sessionByName(name string) (*Session, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	sess, ok := s.Sessions[name]
+	return sess, ok
+}
+
+// findPaneLocation locates a pane across all sessions/windows and returns
+// (session, window, index, found). The returned pointers reference live
+// structures; callers must re-verify before mutating, since sess.mu is not
+// held across the call.
+func (s *Server) findPaneLocation(paneID uint64) (*Session, *Window, int, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, sess := range s.Sessions {
+		for _, w := range sess.Windows {
+			for i, p := range w.Panes {
+				if p.ID == paneID {
+					return sess, w, i, true
+				}
+			}
+		}
+	}
+	return nil, nil, 0, false
+}
+
+// stopForwardersForPane closes the per-forwarder done channel of every
+// client currently subscribed to paneID. Safe to call multiple times.
+func (s *Server) stopForwardersForPane(paneID uint64) {
+	s.mu.RLock()
+	clients := make([]*Client, 0, len(s.clients))
+	for _, c := range s.clients {
+		clients = append(clients, c)
+	}
+	s.mu.RUnlock()
+	for _, c := range clients {
+		c.stopForwarder(paneID)
+	}
+}
