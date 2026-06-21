@@ -4,6 +4,13 @@
 /bin/
 /dist/
 
+# Local-built server binaries. The integration test builds to a temp dir,
+# but developers running `go build ./cmd/mintmux` leave a copy here.
+cmd/mintmux/mintmux
+cmd/mm-attach/mm-attach
+cmd/mm-ctl/mm-ctl
+cmd/mm-send/mm-send
+
 # Editor/OS
 .DS_Store
 .idea/
