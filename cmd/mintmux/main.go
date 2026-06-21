@@ -15,6 +15,7 @@ import (
 	"os/signal"
 	"syscall"
 
+	"mintmux/internal/lua"
 	"mintmux/internal/metrics"
 	"mintmux/internal/server"
 )
@@ -38,6 +39,15 @@ func main() {
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
+
+	// Lua scripting surface. The runtime is alive but idle (no script
+	// is loaded by default); agents can wire scripts in via a future
+	// -script flag. BridgeLua wires pane events into the runtime's
+	// on_event channel; luaRT.Run drains it on its own goroutine.
+	luaRT := lua.New(srv, counters)
+	srv.BridgeLua(luaRT)
+	go luaRT.Run(ctx)
+	defer luaRT.Close()
 
 	if err := srv.Listen(ctx); err != nil {
 		logger.Fatalf("listen: %v", err)

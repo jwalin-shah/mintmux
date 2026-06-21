@@ -43,6 +43,8 @@ type Server struct {
 
 	mu        sync.RWMutex // protects Sessions, panes, clients
 	clientsWg sync.WaitGroup
+
+	luaB *luaBridge // Lua bridge; nil until BridgeLua is called
 }
 
 // New constructs a Server. Call Listen before Serve.
@@ -56,6 +58,7 @@ func New(sockPath string, c *metrics.Counters) *Server {
 		panes:    map[uint64]*pane.Pane{},
 		clients:  map[uint64]*Client{},
 		Counters: c,
+		luaB:     newLuaBridge(),
 	}
 }
 
@@ -204,18 +207,25 @@ func (s *Server) unregisterSession(name string) {
 	s.mu.Unlock()
 }
 
-// registerPane / unregisterPane manage s.panes under s.mu.
+// registerPane / unregisterPane manage s.panes under s.mu. They also
+// notify the Lua bridge so any registered runtimes see new panes.
 
 func (s *Server) registerPane(p *pane.Pane) {
 	s.mu.Lock()
 	s.panes[p.ID] = p
 	s.mu.Unlock()
+	if s.luaB != nil {
+		s.onPaneRegistered(p)
+	}
 }
 
 func (s *Server) unregisterPane(id uint64) {
 	s.mu.Lock()
 	delete(s.panes, id)
 	s.mu.Unlock()
+	if s.luaB != nil {
+		s.onPaneUnregistered(id)
+	}
 }
 
 // paneByID looks up a pane. Returns (pane, true) on hit.
