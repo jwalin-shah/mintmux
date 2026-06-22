@@ -170,6 +170,25 @@ func anonName(n uint64) string {
 	return "anon-" + string(buf[i:])
 }
 
+// CapturePane is the Lua-bound entry for mm.capture_pane. Returns the pane's
+// recent scrollback bytes; maxBytes <= 0 returns the full ring, otherwise
+// the last maxBytes bytes (matching tmux's capture-pane -E semantics).
+//
+// The wire path (dispatcher.go "capture_pane") uses p.ScrollbackBytes
+// directly without going through this method, but they share the same
+// underlying buffer so the two ingress paths cannot disagree.
+func (s *Server) CapturePane(paneID uint64, maxBytes int) ([]byte, error) {
+	p, ok := s.paneByID(paneID)
+	if !ok {
+		return nil, errs.ErrPaneNotFound
+	}
+	data := p.ScrollbackBytes()
+	if maxBytes > 0 && len(data) > maxBytes {
+		data = data[len(data)-maxBytes:]
+	}
+	return data, nil
+}
+
 // KillSession is the Lua-bound entry for mm.kill_session. Mirrors
 // dispatcher.go's "kill_session" case without ctrl_ack.
 func (s *Server) KillSession(name string) error {

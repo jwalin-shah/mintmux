@@ -103,3 +103,74 @@ func TestSendBlocking_RealRoundTrip(t *testing.T) {
 		t.Errorf("EventsDelivered = 0, want > 0 (AX-009/AX-010 wiring: bridge delivered a send_ack)")
 	}
 }
+
+func TestWaitFor_MatchesOutput(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires pty")
+	}
+
+	sockPath := t.TempDir() + "/m.sock"
+	counters := metrics.New()
+	srv := server.New(sockPath, counters)
+	t.Cleanup(srv.Close)
+
+	// Pane that prints READY after a short delay.
+	if _, err := srv.NewSession("waitfor", `sh -c "sleep 0.1 && echo READY"`); err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+
+	rt := lua.New(srv, counters)
+	srv.BridgeLua(rt)
+	t.Cleanup(rt.Close)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan struct{})
+	go func() { rt.Run(ctx); close(runDone) }()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-runDone:
+		case <-time.After(2 * time.Second):
+			t.Errorf("lua Runtime.Run did not exit after cancel")
+		}
+	})
+
+	// mm.wait_for should match "READY" in the pane output.
+	if err := rt.LoadString(`result = mm.wait_for(1, "READY", 5000)`); err != nil {
+		t.Fatalf("LoadString: %v", err)
+	}
+	got := rt.LookupGlobal("result").String()
+	if got != "READY" {
+		t.Fatalf("mm.wait_for = %q, want %q", got, "READY")
+	}
+}
+
+func TestWaitFor_Timeout(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires pty")
+	}
+
+	sockPath := t.TempDir() + "/m.sock"
+	srv := server.New(sockPath, nil)
+	t.Cleanup(srv.Close)
+
+	if _, err := srv.NewSession("timeout", "/bin/cat"); err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+
+	rt := lua.New(srv, nil)
+	srv.BridgeLua(rt)
+	t.Cleanup(rt.Close)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	go rt.Run(ctx)
+	t.Cleanup(cancel)
+
+	if err := rt.LoadString(`result = mm.wait_for(1, "NEVERMATCHES", 200)`); err != nil {
+		t.Fatalf("LoadString: %v", err)
+	}
+	got := rt.LookupGlobal("result").String()
+	if got != "ETIMEDOUT" {
+		t.Fatalf("mm.wait_for timeout = %q, want \"ETIMEDOUT\"", got)
+	}
+}

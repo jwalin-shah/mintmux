@@ -167,10 +167,28 @@ func (c *Client) dispatcherLoop() {
 //   - sub.Dead is true (the sub is fully wedged),
 //   - an "exit" event is observed (the pane has terminated; no further
 //     events will arrive on this sub.Out),
-//   - done is closed (the client is shutting down).
+//   - done is closed (the client is shutting down or unsubscribed).
+//
+// P1 fix — event leak after unsubscribe: Go's select is fair between
+// ready cases, so when done closes while sub.Out has buffered events,
+// select can pick sub.Out and deliver a stray event after the
+// unsubscribe ctrl_ack. Two guards close this window:
+//
+//  1. Priority check at the top of every iteration: if done is already
+//     closed, return before reading another event.
+//  2. After dequeuing from sub.Out, re-check done before delivery: if
+//     done closed while we were blocked in the select, discard the event
+//     rather than delivering it after the ack.
 func (c *Client) forwardEvents(paneID uint64, sub *pane.Sub, done <-chan struct{}) {
 	defer c.forwardersWg.Done()
 	for {
+		// Priority check: if done is already closed, stop before
+		// pulling another event off sub.Out.
+		select {
+		case <-done:
+			return
+		default:
+		}
 		if sub.Dead.Load() {
 			return
 		}
@@ -180,6 +198,13 @@ func (c *Client) forwardEvents(paneID uint64, sub *pane.Sub, done <-chan struct{
 		case ev := <-sub.Out:
 			if ev == nil {
 				return
+			}
+			// Re-check done: done may have closed while we were blocked
+			// above. Discard rather than deliver after the unsubscribe ack.
+			select {
+			case <-done:
+				return
+			default:
 			}
 			c.deliverPaneEvent(sub, ev)
 			if ev.Kind == "exit" {
@@ -274,13 +299,18 @@ func (c *Client) stopAllForwarders() {
 }
 
 // unsubscribePane detaches the client from a pane. Idempotent.
+//
+// P1 fix: after closing done we drain sub.Out so the forwarder goroutine
+// cannot pick up a buffered event and deliver it to outBuf after the
+// ctrl_ack for the unsubscribe command. Combined with the re-check inside
+// forwardEvents, this eliminates the stray-events-after-ack race.
 func (c *Client) unsubscribePane(paneID uint64) {
 	c.subsMu.Lock()
 	done, hadFwd := c.forwarders[paneID]
 	if hadFwd {
 		delete(c.forwarders, paneID)
 	}
-	_, hadSub := c.subs[paneID]
+	sub, hadSub := c.subs[paneID]
 	if hadSub {
 		delete(c.subs, paneID)
 	}
@@ -289,9 +319,35 @@ func (c *Client) unsubscribePane(paneID uint64) {
 	if hadFwd && done != nil {
 		close(done)
 	}
+	// Drain any events buffered in sub.Out so they cannot be picked up by
+	// the forwarder goroutine after done is closed.
+	if sub != nil {
+		for {
+			select {
+			case <-sub.Out:
+			default:
+				goto drained
+			}
+		}
+	drained:
+	}
 	if hadSub && c.server != nil {
 		if pp, ok := c.server.paneByID(paneID); ok {
 			pp.Unsubscribe(c.ID)
 		}
+	}
+}
+
+// unsubscribeAll detaches the client from every currently subscribed pane.
+// Used by the pane=0 unsubscribe command (global detach).
+func (c *Client) unsubscribeAll() {
+	c.subsMu.Lock()
+	paneIDs := make([]uint64, 0, len(c.subs))
+	for id := range c.subs {
+		paneIDs = append(paneIDs, id)
+	}
+	c.subsMu.Unlock()
+	for _, id := range paneIDs {
+		c.unsubscribePane(id)
 	}
 }

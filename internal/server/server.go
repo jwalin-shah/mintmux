@@ -83,7 +83,10 @@ func (s *Server) Listen(ctx context.Context) error {
 // Serve accepts connections until ctx is canceled or the listener is
 // closed. Each accepted connection is handled in its own goroutine.
 func (s *Server) Serve(ctx context.Context) error {
-	if s.listener == nil {
+	s.mu.RLock()
+	ln := s.listener
+	s.mu.RUnlock()
+	if ln == nil {
 		return errors.New("server: not listening")
 	}
 
@@ -95,7 +98,7 @@ func (s *Server) Serve(ctx context.Context) error {
 	}()
 
 	for {
-		conn, err := s.listener.Accept()
+		conn, err := ln.Accept()
 		if err != nil {
 			if s.closed.Load() {
 				return nil
@@ -166,9 +169,12 @@ func (s *Server) Shutdown(ctx context.Context) error {
 }
 
 func (s *Server) closeListener() {
-	if s.listener != nil {
-		_ = s.listener.Close()
-		s.listener = nil
+	s.mu.Lock()
+	ln := s.listener
+	s.listener = nil
+	s.mu.Unlock()
+	if ln != nil {
+		_ = ln.Close()
 	}
 }
 
@@ -211,12 +217,28 @@ func (s *Server) unregisterSession(name string) {
 // notify the Lua bridge so any registered runtimes see new panes.
 
 func (s *Server) registerPane(p *pane.Pane) {
+	p.OnExit = func(pp *pane.Pane) { s.handlePaneExit(pp) }
 	s.mu.Lock()
 	s.panes[p.ID] = p
 	s.mu.Unlock()
 	if s.luaB != nil {
 		s.onPaneRegistered(p)
 	}
+}
+
+// handlePaneExit is called when a pane's process exits naturally (not via
+// kill_pane/kill_session). It stops subscriber forwarders and removes the
+// pane from the session window so list_panes no longer shows it. The pane
+// intentionally stays in s.panes so capture_pane can still read scrollback
+// from a completed pane; explicit kill_pane/kill_session removes it.
+// A goroutine drives Close() to avoid deadlock (this callback runs on the
+// pane's own reader goroutine which Close() would otherwise wait for).
+func (s *Server) handlePaneExit(p *pane.Pane) {
+	s.stopForwardersForPane(p.ID)
+	if sess, w, idx, found := s.findPaneLocation(p.ID); found {
+		sess.removePaneAt(w, idx)
+	}
+	go p.Close()
 }
 
 func (s *Server) unregisterPane(id uint64) {

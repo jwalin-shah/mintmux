@@ -467,6 +467,44 @@ func TestT_SendBusy(t *testing.T) {
 	t.Skip("known gap: in_chan drains faster than Send can fill on this host; EBUSY is racy to reproduce")
 }
 
+// TestT_PaneScrollback proves that ScrollbackBytes() returns the recent PTY
+// output of a pane regardless of subscriber state. A caller that never
+// subscribes can still recover "hello" from a `printf "hello\n"; exit 0`
+// child. The PTY cooked mode rewrites \n → \r\n, so we look for "hello"
+// (any case where the leading characters survive translation).
+func TestT_PaneScrollback(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires pty")
+	}
+	c := metrics.New()
+	p, err := Spawn(Config{
+		ID: 7, Session: "test", Command: `printf "hello\n"; exit 0`, Counters: c,
+	})
+	if err != nil {
+		t.Fatalf("Spawn: %v", err)
+	}
+	defer p.Close()
+
+	// Intentionally do NOT subscribe — the point is to read scrollback
+	// from a non-subscribed caller. Drain a bounded deadline looking at
+	// ScrollbackBytes() so we exit as soon as the bytes arrive.
+	deadline := time.After(5 * time.Second)
+	for {
+		select {
+		case <-deadline:
+			t.Fatalf("scrollback never contained hello; got %q", p.ScrollbackBytes())
+		default:
+		}
+		got := string(p.ScrollbackBytes())
+		if strings.Contains(got, "hello") {
+			return
+		}
+		// Sleep briefly before re-checking; the child may not have printed
+		// yet. 10ms is generous and keeps the test fast.
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 // itoaSmall avoids strconv import for the small integer range we need.
 func itoaSmall(i int) string {
 	if i == 0 {

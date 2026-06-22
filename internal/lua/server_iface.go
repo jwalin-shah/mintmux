@@ -29,4 +29,7 @@ type LuaServer interface {
 	NewSession(name, cmd string) (string, error)
 	// KillSession tears down a session and all of its panes.
 	KillSession(name string) error
+	// CapturePane returns the pane's recent scrollback bytes. maxBytes <= 0
+	// returns the entire scrollback; otherwise the last maxBytes bytes.
+	CapturePane(paneID uint64, maxBytes int) ([]byte, error)
 }

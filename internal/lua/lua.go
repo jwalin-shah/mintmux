@@ -17,6 +17,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -33,16 +34,18 @@ const CallbackChanCap = 256
 
 // Runtime owns the Lua state and serializes all LState access.
 type Runtime struct {
-	L         *lua.LState
-	mu        sync.Mutex // guards L (gopher-lua is single-threaded)
-	muSubs    sync.Mutex // guards cbSubs (concurrent reads from Run/Dispatch and writes from onEvent/offEvent)
-	svr       LuaServer
-	counters  *metrics.Counters
-	cbCh      chan *CallbackMsg
-	cbSubs    map[int]*callbackEntry
-	nextCb    atomic.Uint64
-	closed    atomic.Bool
-	closeOnce sync.Once
+	L            *lua.LState
+	mu           sync.Mutex // guards L (gopher-lua is single-threaded)
+	muSubs       sync.Mutex // guards cbSubs (concurrent reads from Run/Dispatch and writes from onEvent/offEvent)
+	svr          LuaServer
+	counters     *metrics.Counters
+	cbCh         chan *CallbackMsg
+	cbSubs       map[int]*callbackEntry
+	waitForSubs  map[int]*waitForEntry
+	waitExitSubs map[int]*waitExitEntry
+	nextCb       atomic.Uint64
+	closed       atomic.Bool
+	closeOnce    sync.Once
 	// dispatchWg counts in-flight Dispatch producers (forwarders calling
 	// rt.Dispatch from goroutines other than Run). Close blocks on this
 	// WaitGroup before closing cbCh, which prevents the race where a
@@ -61,6 +64,25 @@ type callbackEntry struct {
 	Filter    uint64        // 0 = all panes; otherwise, only events whose Pane == Filter are delivered
 	wakeup    chan struct{} // optional; closed by dispatchOne when a matching event is delivered
 	wakeOnce  sync.Once     // ensures wakeup is closed exactly once
+}
+
+// waitForEntry is a pattern-match waiter registered by mm.wait_for. dispatchOne
+// checks every "out" event against re and sends the matched bytes (as string)
+// on wakeup (buffered 1) if there's a match. The registering goroutine blocks
+// on wakeup or a deadline timer.
+type waitForEntry struct {
+	paneID uint64 // 0 = any pane
+	re     *regexp.Regexp
+	wakeup chan string // buffered 1; carries the matched text
+}
+
+// waitExitEntry is an exit-code waiter registered by mm.run. dispatchOne sends
+// the exit code on wakeup when an exit event fires for paneID. paneID may be
+// updated (under mu) after registration once the spawned pane's ID is known.
+type waitExitEntry struct {
+	mu     sync.Mutex
+	paneID uint64   // updated post-spawn; 0 = any pane
+	wakeup chan int // buffered 1; carries exit code
 }
 
 // CallbackMsg is a single event delivered to Lua on_event callbacks. Field
@@ -92,11 +114,13 @@ func New(svr LuaServer, c *metrics.Counters) *Runtime {
 	lua.OpenCoroutine(L)
 
 	r := &Runtime{
-		L:        L,
-		svr:      svr,
-		counters: c,
-		cbCh:     make(chan *CallbackMsg, CallbackChanCap),
-		cbSubs:   map[int]*callbackEntry{},
+		L:            L,
+		svr:          svr,
+		counters:     c,
+		cbCh:         make(chan *CallbackMsg, CallbackChanCap),
+		cbSubs:       map[int]*callbackEntry{},
+		waitForSubs:  map[int]*waitForEntry{},
+		waitExitSubs: map[int]*waitExitEntry{},
 	}
 	r.registerMM()
 	return r
@@ -113,6 +137,9 @@ func (r *Runtime) registerMM() {
 	r.L.SetField(mm, "list_panes", r.L.NewFunction(r.luaListPanes))
 	r.L.SetField(mm, "new_session", r.L.NewFunction(r.luaNewSession))
 	r.L.SetField(mm, "kill_session", r.L.NewFunction(r.luaKillSession))
+	r.L.SetField(mm, "capture_pane", r.L.NewFunction(r.luaCapturePane))
+	r.L.SetField(mm, "wait_for", r.L.NewFunction(r.luaWaitFor))
+	r.L.SetField(mm, "run", r.L.NewFunction(r.luaRun))
 	r.L.SetField(mm, "on_event", r.L.NewFunction(r.onEvent))
 	r.L.SetField(mm, "off_event", r.L.NewFunction(r.offEvent))
 	r.L.SetField(mm, "ping", r.L.NewFunction(r.luaPing))
@@ -214,6 +241,34 @@ func (r *Runtime) dispatchOne(ev *CallbackMsg) {
 			}
 		}
 	}
+	// Signal wait_for waiters on matching out events.
+	if ev.Kind == "out" && len(ev.Data) > 0 {
+		for _, w := range r.waitForSubs {
+			if w.paneID != 0 && w.paneID != ev.Pane {
+				continue
+			}
+			if m := w.re.Find(ev.Data); m != nil {
+				select {
+				case w.wakeup <- string(m):
+				default:
+				}
+			}
+		}
+	}
+	// Signal wait_exit waiters on exit events.
+	if ev.Kind == "exit" {
+		for _, w := range r.waitExitSubs {
+			w.mu.Lock()
+			pid := w.paneID
+			w.mu.Unlock()
+			if pid == 0 || pid == ev.Pane {
+				select {
+				case w.wakeup <- ev.Code:
+				default:
+				}
+			}
+		}
+	}
 	subs := make([]*callbackEntry, 0, len(r.cbSubs))
 	for _, e := range r.cbSubs {
 		if e.LFunction != nil && (e.Filter == 0 || e.Filter == ev.Pane) {
@@ -284,8 +339,8 @@ func (r *Runtime) dispatchOne(ev *CallbackMsg) {
 // (the second closed-check in Dispatch) and exit before we touch cbCh.
 func (r *Runtime) Close() {
 	r.closeOnce.Do(func() {
-		r.dispatchWg.Wait()
-		r.closed.Store(true)
+		r.closed.Store(true) // must be set before Wait so Dispatch's second check sees it
+		r.dispatchWg.Wait()  // drain producers that passed the first closed check before us
 		close(r.cbCh)
 		r.mu.Lock()
 		if r.L != nil {

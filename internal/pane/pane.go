@@ -80,10 +80,25 @@ type Pane struct {
 	muSubs sync.RWMutex
 	subs   map[uint64]*Sub
 
+	// Scrollback is the pane-wide ring of recent PTY output, separate from
+	// the per-subscriber Sub.Ring. Any caller (wire capture_pane, Lua
+	// capture_pane) can read it without being subscribed from the start.
+	//
+	// Writer: only p.reader() (see reader comment below).
+	// Reader: ScrollbackBytes() — used by the dispatcher/Lua bridge.
+	// Concurrency: Ring.mu serializes Read/Write inside Ring; the writer is
+	// a single goroutine so no additional pane-level lock is needed.
+	Scrollback Ring
+
 	counters *metrics.Counters
 
 	// diagnostic — last exit status, set by reader
 	exitCode atomic.Int32
+
+	// OnExit is called once when the pane process exits naturally (EOF/EIO
+	// on the PTY). It is NOT called when Close() drives the teardown. The
+	// callback runs on the reader goroutine; it must not acquire pane locks.
+	OnExit func(*Pane)
 }
 
 // Event is the wire-level event (subset of proto.Event; sent to dispatcher).
@@ -143,14 +158,15 @@ func Spawn(cfg Config) (*Pane, error) {
 	}
 
 	p := &Pane{
-		ID:       cfg.ID,
-		Session:  cfg.Session,
-		Command:  cfg.Command,
-		cmd:      cmd,
-		pty:      master,
-		inChan:   make(chan Send, InChanCap),
-		subs:     map[uint64]*Sub{},
-		counters: cfg.Counters,
+		ID:         cfg.ID,
+		Session:    cfg.Session,
+		Command:    cfg.Command,
+		cmd:        cmd,
+		pty:        master,
+		inChan:     make(chan Send, InChanCap),
+		subs:       map[uint64]*Sub{},
+		Scrollback: NewRing(RingBytes),
+		counters:   cfg.Counters,
 	}
 	cfg.Counters.PanesCreated.Add(1)
 	p.children.Add(2)
@@ -285,6 +301,11 @@ func (p *Pane) reader() {
 			copy(data, buf[:n])
 			ev := &Event{Pane: p.ID, Kind: "out", Seq: seq, Data: data}
 			p.fanout(ev)
+			// Scrollback is written from the same goroutine AFTER fanout so
+			// the pane-wide capture sees every byte in the same order the
+			// subscribers do. No additional locking: Ring.mu serializes this
+			// against ScrollbackBytes() reads.
+			p.Scrollback.Write(data)
 		}
 		if err != nil {
 			if err != io.EOF {
@@ -301,6 +322,9 @@ func (p *Pane) reader() {
 				Code: waitStatus,
 			})
 			p.counters.PanesExited.Add(1)
+			if p.OnExit != nil {
+				p.OnExit(p)
+			}
 			return
 		}
 	}
@@ -393,6 +417,13 @@ func (p *Pane) fanout(ev *Event) {
 			}
 		}
 	}
+}
+
+// ScrollbackBytes returns the pane-wide scrollback contents in chronological
+// order. Safe to call concurrently with reader(); Ring.mu serializes the
+// access. Returns a fresh copy — the caller may retain it indefinitely.
+func (p *Pane) ScrollbackBytes() []byte {
+	return p.Scrollback.Bytes()
 }
 
 // reap waits on the child PID and returns its exit code.

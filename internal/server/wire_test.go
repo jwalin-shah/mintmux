@@ -1,0 +1,316 @@
+// Package server_test exercises the full wire protocol over a real Unix socket.
+// These tests are the closest thing to "a real agent talking to mintmux" —
+// they go through net.Dial, JSON encoding, and the dispatcher, not internal Go
+// calls. If something breaks at the protocol boundary, these catch it.
+package server_test
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net"
+	"os"
+	"runtime"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"mintmux/internal/metrics"
+	"mintmux/internal/proto"
+	"mintmux/internal/server"
+)
+
+var sockCounter atomic.Uint64
+
+// dial connects to srv over its Unix socket and returns a ready Frame.
+func dial(t *testing.T, srv *server.Server) *proto.Frame {
+	t.Helper()
+	var conn net.Conn
+	var err error
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		conn, err = net.Dial("unix", srv.Sock)
+		if err == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err != nil {
+		t.Fatalf("dial %s: %v", srv.Sock, err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	return proto.NewFrame(conn)
+}
+
+// handshake sends hello and returns the client ID.
+func handshake(t *testing.T, fr *proto.Frame) uint64 {
+	t.Helper()
+	if err := fr.WriteCmd(&proto.Cmd{V: 1, Kind: "hello"}); err != nil {
+		t.Fatalf("hello: %v", err)
+	}
+	ev, err := fr.ReadEvent()
+	if err != nil {
+		t.Fatalf("hello ack: %v", err)
+	}
+	if ev.Result != "" && ev.Result != proto.ResultOK {
+		t.Fatalf("hello rejected: %s", ev.Result)
+	}
+	return ev.Client
+}
+
+// shortSock returns a short socket path under /tmp to stay within macOS's
+// 104-byte unix socket path limit. t.TempDir() paths under /var/folders/...
+// are too long and cause bind: invalid argument.
+func shortSock(t *testing.T) string {
+	t.Helper()
+	path := fmt.Sprintf("/tmp/mmw%d.sock", sockCounter.Add(1))
+	t.Cleanup(func() { os.Remove(path) })
+	return path
+}
+
+// startServer boots a Server with Listen+Serve and returns it ready for connections.
+func startServer(t *testing.T) *server.Server {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("requires unix socket + pty")
+	}
+	srv := server.New(shortSock(t), metrics.New())
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(func() {
+		cancel()
+		srv.Close()
+	})
+	if err := srv.Listen(ctx); err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	go srv.Serve(ctx) //nolint:errcheck
+	return srv
+}
+
+// TestWire_NewSessionAndSubscribe: create a session over the wire, subscribe to
+// its pane, read out events, verify we get output.
+func TestWire_NewSessionAndSubscribe(t *testing.T) {
+	srv := startServer(t)
+	fr := dial(t, srv)
+	handshake(t, fr)
+
+	// new_session with a command that prints immediately.
+	if err := fr.WriteCmd(&proto.Cmd{V: 1, Kind: "new_session", Session: "wire1",
+		Cmd: `sh -c "echo WIRE_HELLO"`}); err != nil {
+		t.Fatal(err)
+	}
+	ack, err := fr.ReadEvent()
+	if err != nil || ack.Result != proto.ResultOK {
+		t.Fatalf("new_session ack: %v %s", err, ack.Result)
+	}
+
+	// Subscribe to pane 1.
+	if err := fr.WriteCmd(&proto.Cmd{V: 1, Kind: "subscribe", Pane: 1}); err != nil {
+		t.Fatal(err)
+	}
+	ack, err = fr.ReadEvent()
+	if err != nil || ack.Result != proto.ResultOK {
+		t.Fatalf("subscribe ack: %v %s", err, ack.Result)
+	}
+
+	// Drain events until we see "WIRE_HELLO" in an out event or timeout.
+	found := false
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		ev, err := fr.ReadEvent()
+		if err != nil {
+			break
+		}
+		if ev.Kind == "out" && strings.Contains(string(ev.Data), "WIRE_HELLO") {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Error("never received WIRE_HELLO in out events")
+	}
+}
+
+// TestWire_CapturePane: create a pane, wait for it to produce output, then
+// issue capture_pane over the wire and verify the scrollback comes back.
+func TestWire_CapturePane(t *testing.T) {
+	srv := startServer(t)
+	fr := dial(t, srv)
+	handshake(t, fr)
+
+	if err := fr.WriteCmd(&proto.Cmd{V: 1, Kind: "new_session", Session: "cap1",
+		Cmd: `sh -c "echo CAP_TARGET && echo LINE2"`}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fr.ReadEvent(); err != nil {
+		t.Fatalf("new_session ack: %v", err)
+	}
+
+	// Give the pane time to run and fill the scrollback ring.
+	time.Sleep(300 * time.Millisecond)
+
+	// capture_pane: ask for the scrollback.
+	if err := fr.WriteCmd(&proto.Cmd{V: 1, Kind: "capture_pane", Pane: 1}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Expect: first a "capture" event, then a ctrl_ack OK.
+	var captureData []byte
+	for i := 0; i < 5; i++ {
+		ev, err := fr.ReadEvent()
+		if err != nil {
+			t.Fatalf("read: %v", err)
+		}
+		if ev.Kind == "capture" {
+			captureData = ev.Data
+		}
+		if ev.Kind == "ctrl_ack" {
+			break
+		}
+	}
+
+	got := string(captureData)
+	t.Logf("capture_pane wire response: %d bytes: %q", len(got), got)
+	if !strings.Contains(got, "CAP_TARGET") {
+		t.Errorf("missing CAP_TARGET in wire capture: %q", got)
+	}
+}
+
+// TestWire_Ping: basic round-trip latency check.
+func TestWire_Ping(t *testing.T) {
+	srv := startServer(t)
+	fr := dial(t, srv)
+	handshake(t, fr)
+
+	start := time.Now()
+	if err := fr.WriteCmd(&proto.Cmd{V: 1, Kind: "ping", ID: 42}); err != nil {
+		t.Fatal(err)
+	}
+	ev, err := fr.ReadEvent()
+	if err != nil || ev.Kind != "pong" {
+		t.Fatalf("pong: %v %+v", err, ev)
+	}
+	t.Logf("ping RTT: %v", time.Since(start))
+}
+
+// TestWire_MultiClient: two clients both subscribe to the same pane and both
+// receive the out events — fanout invariant I1.
+func TestWire_MultiClient(t *testing.T) {
+	srv := startServer(t)
+
+	// Client A creates the session.
+	frA := dial(t, srv)
+	handshake(t, frA)
+	if err := frA.WriteCmd(&proto.Cmd{V: 1, Kind: "new_session", Session: "multi",
+		Cmd: `sh -c "sleep 0.1 && echo FANOUT_MSG"`}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := frA.ReadEvent(); err != nil {
+		t.Fatalf("new_session ack: %v", err)
+	}
+	if err := frA.WriteCmd(&proto.Cmd{V: 1, Kind: "subscribe", Pane: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := frA.ReadEvent(); err != nil {
+		t.Fatalf("subscribe A ack: %v", err)
+	}
+
+	// Client B subscribes independently.
+	frB := dial(t, srv)
+	handshake(t, frB)
+	if err := frB.WriteCmd(&proto.Cmd{V: 1, Kind: "subscribe", Pane: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := frB.ReadEvent(); err != nil {
+		t.Fatalf("subscribe B ack: %v", err)
+	}
+
+	// Both should receive FANOUT_MSG.
+	recv := func(label string, fr *proto.Frame) bool {
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			ev, err := fr.ReadEvent()
+			if err != nil {
+				return false
+			}
+			if ev.Kind == "out" && strings.Contains(string(ev.Data), "FANOUT_MSG") {
+				return true
+			}
+		}
+		return false
+	}
+
+	gotA := make(chan bool, 1)
+	gotB := make(chan bool, 1)
+	go func() { gotA <- recv("A", frA) }()
+	go func() { gotB <- recv("B", frB) }()
+
+	if !<-gotA {
+		t.Error("client A did not receive FANOUT_MSG")
+	}
+	if !<-gotB {
+		t.Error("client B did not receive FANOUT_MSG")
+	}
+}
+
+// TestWire_SendAndReceive: send bytes into a pane over the wire, read them
+// back from the echo (via /bin/cat), verify the round-trip.
+func TestWire_SendAndReceive(t *testing.T) {
+	srv := startServer(t)
+	fr := dial(t, srv)
+	handshake(t, fr)
+
+	if err := fr.WriteCmd(&proto.Cmd{V: 1, Kind: "new_session", Session: "echo1",
+		Cmd: "/bin/cat"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fr.ReadEvent(); err != nil {
+		t.Fatalf("new_session ack: %v", err)
+	}
+	if err := fr.WriteCmd(&proto.Cmd{V: 1, Kind: "subscribe", Pane: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fr.ReadEvent(); err != nil {
+		t.Fatalf("subscribe ack: %v", err)
+	}
+
+	// Send a payload.
+	payload := []byte("ECHO_TEST\n")
+	if err := fr.WriteCmd(&proto.Cmd{V: 1, Kind: "send", Pane: 1, Data: payload}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Drain events until we see the echo or send_ack.
+	found := false
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		ev, err := fr.ReadEvent()
+		if err != nil {
+			break
+		}
+		if ev.Kind == "out" && strings.Contains(string(ev.Data), "ECHO_TEST") {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Error("ECHO_TEST not echoed back")
+	}
+}
+
+// Ensure json round-trip works for Cmd/Event — proto package sanity check.
+func TestWire_ProtoRoundTrip(t *testing.T) {
+	cmd := &proto.Cmd{V: 1, Kind: "send", Pane: 3, Data: []byte("hello\n")}
+	b, err := json.Marshal(cmd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out proto.Cmd
+	if err := json.Unmarshal(b, &out); err != nil {
+		t.Fatal(err)
+	}
+	if out.Pane != 3 || string(out.Data) != "hello\n" {
+		t.Errorf("round-trip mismatch: %+v", out)
+	}
+}

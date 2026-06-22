@@ -2,15 +2,15 @@ package server
 
 import "mintmux/internal/proto"
 
-// ack sends a ctrl_ack event back to the client. Non-blocking: drops
-// with a counter increment when outBuf is full. cmd may be nil for
-// replies to wire-level errors where we could not parse a command id.
+// ack sends a ctrl_ack event back to the client. Blocks until the event
+// is enqueued or the client is done. cmd may be nil for replies to
+// wire-level errors where we could not parse a command id.
 //
-// Spec deviated from: the task text shows `c.outBuf <- ev // blocks if
-// buffer full`, but the CRITICAL RULES section mandates "Never block on
-// a slow client's outBuf; drop with counter increment" and I6. ack uses
-// a select-with-default (and a <-c.done arm) so a slow or closed client
-// never wedges the dispatcher.
+// P4 fix: the previous implementation had a `default` drop arm so ctrl_acks
+// were silently lost when outBuf was full under stress. ctrl_acks are
+// critical — the client cannot make forward progress without them — so we
+// never drop them. Blocking here is safe: outBuf drains continuously via
+// writeLoop, and the done arm prevents a closed client from wedging dispatch.
 func (c *Client) ack(cmd *proto.Cmd, result string) {
 	ev := &proto.Event{V: 1, Kind: "ctrl_ack", Result: result}
 	if cmd != nil {
@@ -22,10 +22,6 @@ func (c *Client) ack(cmd *proto.Cmd, result string) {
 			c.server.Counters.EventsDelivered.Add(1)
 		}
 	case <-c.done:
-	default:
-		if c.server != nil && c.server.Counters != nil {
-			c.server.Counters.EventsDropped.Add(1)
-		}
 	}
 }
 

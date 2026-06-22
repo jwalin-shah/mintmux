@@ -31,8 +31,12 @@ type fakeServer struct {
 	newSessErr  error
 	killSessErr error
 
+	// capture_pane stub fields.
+	captureRet []byte
+	captureErr error
+
 	// Counters so tests can assert the binding really invoked the right path.
-	sendCalls, resizeCalls, signalCalls, listCalls, newCalls, killCalls atomic.Uint64
+	sendCalls, resizeCalls, signalCalls, listCalls, newCalls, killCalls, captureCalls atomic.Uint64
 }
 
 type fakeSend struct {
@@ -104,6 +108,13 @@ func (f *fakeServer) KillSession(name string) error {
 	defer f.mu.Unlock()
 	f.killCalls.Add(1)
 	return f.killSessErr
+}
+
+func (f *fakeServer) CapturePane(paneID uint64, maxBytes int) ([]byte, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.captureCalls.Add(1)
+	return f.captureRet, f.captureErr
 }
 
 // TestNew_TableRegistered verifies that New installs the mm global table and
