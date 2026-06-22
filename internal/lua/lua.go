@@ -17,6 +17,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -33,16 +34,23 @@ const CallbackChanCap = 256
 
 // Runtime owns the Lua state and serializes all LState access.
 type Runtime struct {
-	L         *lua.LState
-	mu        sync.Mutex // guards L (gopher-lua is single-threaded)
-	muSubs    sync.Mutex // guards cbSubs (concurrent reads from Run/Dispatch and writes from onEvent/offEvent)
-	svr       LuaServer
-	counters  *metrics.Counters
-	cbCh      chan *CallbackMsg
-	cbSubs    map[int]*callbackEntry
-	nextCb    atomic.Uint64
-	closed    atomic.Bool
-	closeOnce sync.Once
+	L            *lua.LState
+	mu           sync.Mutex // guards L (gopher-lua is single-threaded)
+	muSubs       sync.Mutex // guards cbSubs (concurrent reads from Run/Dispatch and writes from onEvent/offEvent)
+	svr          LuaServer
+	counters     *metrics.Counters
+	cbCh         chan *CallbackMsg
+	cbSubs       map[int]*callbackEntry
+	waitForSubs  map[int]*waitForEntry
+	waitExitSubs map[int]*waitExitEntry
+	nextCb       atomic.Uint64
+	closed       atomic.Bool
+	closeOnce    sync.Once
+	// dispatchWg counts in-flight Dispatch producers (forwarders calling
+	// rt.Dispatch from goroutines other than Run). Close blocks on this
+	// WaitGroup before closing cbCh, which prevents the race where a
+	// forwarder is mid-chansend when Close runs.
+	dispatchWg sync.WaitGroup
 }
 
 // callbackEntry is a registered on_event handler. A nil LFunction means the
@@ -56,6 +64,25 @@ type callbackEntry struct {
 	Filter    uint64        // 0 = all panes; otherwise, only events whose Pane == Filter are delivered
 	wakeup    chan struct{} // optional; closed by dispatchOne when a matching event is delivered
 	wakeOnce  sync.Once     // ensures wakeup is closed exactly once
+}
+
+// waitForEntry is a pattern-match waiter registered by mm.wait_for. dispatchOne
+// checks every "out" event against re and sends the matched bytes (as string)
+// on wakeup (buffered 1) if there's a match. The registering goroutine blocks
+// on wakeup or a deadline timer.
+type waitForEntry struct {
+	paneID uint64 // 0 = any pane
+	re     *regexp.Regexp
+	wakeup chan string // buffered 1; carries the matched text
+}
+
+// waitExitEntry is an exit-code waiter registered by mm.run. dispatchOne sends
+// the exit code on wakeup when an exit event fires for paneID. paneID may be
+// updated (under mu) after registration once the spawned pane's ID is known.
+type waitExitEntry struct {
+	mu     sync.Mutex
+	paneID uint64   // updated post-spawn; 0 = any pane
+	wakeup chan int // buffered 1; carries exit code
 }
 
 // CallbackMsg is a single event delivered to Lua on_event callbacks. Field
@@ -87,11 +114,13 @@ func New(svr LuaServer, c *metrics.Counters) *Runtime {
 	lua.OpenCoroutine(L)
 
 	r := &Runtime{
-		L:        L,
-		svr:      svr,
-		counters: c,
-		cbCh:     make(chan *CallbackMsg, CallbackChanCap),
-		cbSubs:   map[int]*callbackEntry{},
+		L:            L,
+		svr:          svr,
+		counters:     c,
+		cbCh:         make(chan *CallbackMsg, CallbackChanCap),
+		cbSubs:       map[int]*callbackEntry{},
+		waitForSubs:  map[int]*waitForEntry{},
+		waitExitSubs: map[int]*waitExitEntry{},
 	}
 	r.registerMM()
 	return r
@@ -108,6 +137,9 @@ func (r *Runtime) registerMM() {
 	r.L.SetField(mm, "list_panes", r.L.NewFunction(r.luaListPanes))
 	r.L.SetField(mm, "new_session", r.L.NewFunction(r.luaNewSession))
 	r.L.SetField(mm, "kill_session", r.L.NewFunction(r.luaKillSession))
+	r.L.SetField(mm, "capture_pane", r.L.NewFunction(r.luaCapturePane))
+	r.L.SetField(mm, "wait_for", r.L.NewFunction(r.luaWaitFor))
+	r.L.SetField(mm, "run", r.L.NewFunction(r.luaRun))
 	r.L.SetField(mm, "on_event", r.L.NewFunction(r.onEvent))
 	r.L.SetField(mm, "off_event", r.L.NewFunction(r.offEvent))
 	r.L.SetField(mm, "ping", r.L.NewFunction(r.luaPing))
@@ -151,7 +183,16 @@ func (r *Runtime) LookupGlobal(name string) lua.LValue {
 // it increments LuaCallbackDropped and returns — I6 isolation requires that a
 // slow or wedged Lua script never stall the producer. Always increments a
 // counter so AX-009/AX-010 wiring is provable.
+//
+// dispatchWg + closed store serve as a happens-before barrier for Close:
+// a forwarder calling Dispatch must Add/Done around its chansend so Close
+// can wait for any in-flight producer to exit before closing cbCh.
 func (r *Runtime) Dispatch(ev *CallbackMsg) {
+	if r.closed.Load() {
+		return
+	}
+	r.dispatchWg.Add(1)
+	defer r.dispatchWg.Done()
 	if r.closed.Load() {
 		return
 	}
@@ -197,6 +238,34 @@ func (r *Runtime) dispatchOne(ev *CallbackMsg) {
 			if e.Filter == 0 || e.Filter == ev.Pane {
 				e.wakeOnce.Do(func() { close(e.wakeup) })
 				delete(r.cbSubs, id)
+			}
+		}
+	}
+	// Signal wait_for waiters on matching out events.
+	if ev.Kind == "out" && len(ev.Data) > 0 {
+		for _, w := range r.waitForSubs {
+			if w.paneID != 0 && w.paneID != ev.Pane {
+				continue
+			}
+			if m := w.re.Find(ev.Data); m != nil {
+				select {
+				case w.wakeup <- string(m):
+				default:
+				}
+			}
+		}
+	}
+	// Signal wait_exit waiters on exit events.
+	if ev.Kind == "exit" {
+		for _, w := range r.waitExitSubs {
+			w.mu.Lock()
+			pid := w.paneID
+			w.mu.Unlock()
+			if pid == 0 || pid == ev.Pane {
+				select {
+				case w.wakeup <- ev.Code:
+				default:
+				}
 			}
 		}
 	}
@@ -257,10 +326,21 @@ func (r *Runtime) dispatchOne(ev *CallbackMsg) {
 }
 
 // Close releases the LState and shuts down the callback channel. Idempotent
-// via sync.Once (AX-005).
+// via sync.Once (AX-005). Ordering: wait for in-flight Dispatch producers,
+// set the closed flag, drain Run, then close the LState.
+//
+// Why dispatchWg.Wait first: forwardLua (or any external producer) calls
+// rt.Dispatch under dispatchWg.Add/Done. If Close raced with a chansend,
+// the producer would be sending on a closed channel by the time its
+// WaitGroup counter is incremented — channel-close semantics make the
+// closed channel observable to receivers via Run(), but the producer's
+// chansend itself does not return cleanly. Waiting on dispatchWg forces
+// every producer to observe closed.Store(true) on its next iteration
+// (the second closed-check in Dispatch) and exit before we touch cbCh.
 func (r *Runtime) Close() {
 	r.closeOnce.Do(func() {
-		r.closed.Store(true)
+		r.closed.Store(true) // must be set before Wait so Dispatch's second check sees it
+		r.dispatchWg.Wait()  // drain producers that passed the first closed check before us
 		close(r.cbCh)
 		r.mu.Lock()
 		if r.L != nil {
@@ -268,4 +348,11 @@ func (r *Runtime) Close() {
 		}
 		r.mu.Unlock()
 	})
+}
+
+// IsClosed reports whether Close has run. Kept for symmetry with the
+// forwarder-side guard in forwardLua; the actual race-safety now lives
+// in dispatchWg + the double-check in Dispatch.
+func (r *Runtime) IsClosed() bool {
+	return r.closed.Load()
 }

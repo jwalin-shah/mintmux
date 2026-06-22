@@ -1,9 +1,12 @@
 package server
 
 import (
+	"errors"
 	"fmt"
 	"os"
+	"strings"
 
+	"mintmux/internal/errs"
 	"mintmux/internal/pane"
 	"mintmux/internal/proto"
 )
@@ -28,6 +31,10 @@ func dispatch(c *Client, cmd *proto.Cmd) {
 		if name == "" {
 			name = fmt.Sprintf("anon-%d", s.nextSession.Add(1))
 		}
+		if err := validateSessionName(name); err != nil {
+			c.ack(cmd, proto.ResultEINVAL)
+			return
+		}
 		if _, exists := s.sessionByName(name); exists {
 			c.ack(cmd, proto.ResultEACCES)
 			return
@@ -36,25 +43,27 @@ func dispatch(c *Client, cmd *proto.Cmd) {
 			ID:   s.nextSession.Add(1),
 			Name: name,
 		}
-		if cmd.Cmd != "" {
-			p, err := pane.Spawn(pane.Config{
-				ID:       s.nextPane.Add(1),
-				Session:  name,
-				Command:  cmd.Cmd,
-				Dir:      cmd.Dir,
-				Env:      cmd.Env,
-				Cols:     80,
-				Rows:     24,
-				Counters: s.Counters,
-			})
-			if err != nil {
-				c.ack(cmd, proto.ResultEACCES)
-				return
-			}
-			w := &Window{ID: 1, Panes: []*pane.Pane{p}}
-			sess.addWindow(w)
-			s.registerPane(p)
+		shellCmd := cmd.Cmd
+		if shellCmd == "" {
+			shellCmd = defaultShell()
 		}
+		p, err := pane.Spawn(pane.Config{
+			ID:       s.nextPane.Add(1),
+			Session:  name,
+			Command:  shellCmd,
+			Dir:      cmd.Dir,
+			Env:      cmd.Env,
+			Cols:     80,
+			Rows:     24,
+			Counters: s.Counters,
+		})
+		if err != nil {
+			c.ack(cmd, proto.ResultEACCES)
+			return
+		}
+		w := &Window{ID: 1, Panes: []*pane.Pane{p}}
+		sess.addWindow(w)
+		s.registerPane(p)
 		s.registerSession(sess)
 		c.ack(cmd, proto.ResultOK)
 
@@ -64,8 +73,10 @@ func dispatch(c *Client, cmd *proto.Cmd) {
 			c.ack(cmd, proto.ResultENOENT)
 			return
 		}
-		// Detach every client from every pane in the session, then close
-		// the panes, then drop the session from the map.
+		// Snapshot panes, stop forwarders and unregister synchronously so the
+		// session disappears immediately. Close the panes in a background
+		// goroutine: p.Close() may block up to 5s waiting for SIGTERM → SIGKILL
+		// escalation, and holding the dispatch loop that long is unacceptable.
 		sess.mu.RLock()
 		var toClose []*pane.Pane
 		for _, w := range sess.Windows {
@@ -74,11 +85,15 @@ func dispatch(c *Client, cmd *proto.Cmd) {
 		sess.mu.RUnlock()
 		for _, p := range toClose {
 			s.stopForwardersForPane(p.ID)
-			p.Close()
 			s.unregisterPane(p.ID)
 		}
 		s.unregisterSession(sess.Name)
 		c.ack(cmd, proto.ResultOK)
+		go func() {
+			for _, p := range toClose {
+				p.Close()
+			}
+		}()
 
 	case "attach":
 		// attach subscribes the client to every pane in the session. We do
@@ -86,6 +101,10 @@ func dispatch(c *Client, cmd *proto.Cmd) {
 		// client knows the subscriptions are wired before it starts reading
 		// events). c.ack goes through c.outBuf which is drained by the
 		// writeLoop, so the dispatcher is never blocked by a slow reader.
+		//
+		// After the ctrl_ack we send a meta event with pane ids so that
+		// mm-attach can discover which panes to subscribe to without a
+		// separate list_panes round-trip.
 		sess, ok := s.sessionByName(cmd.Session)
 		if !ok {
 			c.ack(cmd, proto.ResultENOENT)
@@ -93,14 +112,29 @@ func dispatch(c *Client, cmd *proto.Cmd) {
 		}
 		sess.mu.RLock()
 		var targets []*pane.Pane
+		var panesMeta []map[string]any
 		for _, w := range sess.Windows {
-			targets = append(targets, w.Panes...)
+			for _, p := range w.Panes {
+				targets = append(targets, p)
+				panesMeta = append(panesMeta, map[string]any{
+					"id":     p.ID,
+					"window": w.ID,
+				})
+			}
 		}
 		sess.mu.RUnlock()
 		for _, p := range targets {
 			c.subscribePane(p)
 		}
 		c.ack(cmd, proto.ResultOK)
+		c.sendEvent(&proto.Event{
+			V:    1,
+			Kind: "meta",
+			Meta: map[string]any{
+				"session": sess.Name,
+				"panes":   panesMeta,
+			},
+		})
 
 	case "subscribe":
 		p, ok := s.paneByID(cmd.Pane)
@@ -112,56 +146,58 @@ func dispatch(c *Client, cmd *proto.Cmd) {
 		c.ack(cmd, proto.ResultOK)
 
 	case "unsubscribe":
-		c.unsubscribePane(cmd.Pane)
+		// pane=0 means "unsubscribe from all subscribed panes" (global detach).
+		if cmd.Pane == 0 {
+			c.unsubscribeAll()
+		} else {
+			c.unsubscribePane(cmd.Pane)
+		}
 		c.ack(cmd, proto.ResultOK)
 
 	case "send":
-		p, ok := s.paneByID(cmd.Pane)
-		if !ok {
-			c.ack(cmd, proto.ResultENOENT)
-			return
-		}
 		seq := c.nextSeq.Add(1)
-		err := p.Send(pane.Send{
+		ok, err := s.applyPane(cmd.Pane, pane.Send{
 			Kind: "send",
 			From: c.ID,
 			Seq:  seq,
 			Data: cmd.Data,
 		})
-		if err != nil {
+		if !ok {
+			if errors.Is(err, errs.ErrPaneNotFound) {
+				c.ack(cmd, proto.ResultENOENT)
+				return
+			}
 			c.ack(cmd, proto.ResultEBUSY)
 			return
 		}
 		c.ack(cmd, proto.ResultOK)
 
 	case "resize":
-		p, ok := s.paneByID(cmd.Pane)
-		if !ok {
-			c.ack(cmd, proto.ResultENOENT)
-			return
-		}
-		err := p.Send(pane.Send{
+		ok, err := s.applyPane(cmd.Pane, pane.Send{
 			Kind: "resize",
 			Cols: cmd.Cols,
 			Rows: cmd.Rows,
 		})
-		if err != nil {
+		if !ok {
+			if errors.Is(err, errs.ErrPaneNotFound) {
+				c.ack(cmd, proto.ResultENOENT)
+				return
+			}
 			c.ack(cmd, proto.ResultEBUSY)
 			return
 		}
 		c.ack(cmd, proto.ResultOK)
 
 	case "signal":
-		p, ok := s.paneByID(cmd.Pane)
-		if !ok {
-			c.ack(cmd, proto.ResultENOENT)
-			return
-		}
-		err := p.Send(pane.Send{
+		ok, err := s.applyPane(cmd.Pane, pane.Send{
 			Kind: "signal",
 			Sig:  cmd.Sig,
 		})
-		if err != nil {
+		if !ok {
+			if errors.Is(err, errs.ErrPaneNotFound) {
+				c.ack(cmd, proto.ResultENOENT)
+				return
+			}
 			c.ack(cmd, proto.ResultEBUSY)
 			return
 		}
@@ -274,6 +310,24 @@ func dispatch(c *Client, cmd *proto.Cmd) {
 		})
 		c.ack(cmd, proto.ResultOK)
 
+	case "capture_pane":
+		p, ok := s.paneByID(cmd.Pane)
+		if !ok {
+			c.ack(cmd, proto.ResultENOENT)
+			return
+		}
+		data := p.ScrollbackBytes()
+		if cmd.Bytes > 0 && uint64(len(data)) > cmd.Bytes {
+			data = data[len(data)-int(cmd.Bytes):]
+		}
+		c.sendEvent(&proto.Event{
+			V:    1,
+			Kind: "capture",
+			Pane: cmd.Pane,
+			Data: data,
+		})
+		c.ack(cmd, proto.ResultOK)
+
 	case "ping":
 		c.sendEvent(&proto.Event{V: 1, Kind: "pong", ID: cmd.ID})
 
@@ -291,6 +345,19 @@ func defaultShell() string {
 		return sh
 	}
 	return "/bin/sh"
+}
+
+// validateSessionName rejects names that would corrupt JSONL logs or are
+// impractically long. Returns a non-nil error on rejection.
+func validateSessionName(name string) error {
+	const maxLen = 256
+	if len(name) > maxLen {
+		return fmt.Errorf("session name too long (%d > %d)", len(name), maxLen)
+	}
+	if strings.ContainsAny(name, "\x00\n\r") {
+		return fmt.Errorf("session name contains illegal character")
+	}
+	return nil
 }
 
 // findWindowContainingPane locates the window that owns paneID. Returns

@@ -3,37 +3,34 @@ package lua
 import (
 	"errors"
 	"fmt"
+	"regexp"
+	"strings"
 	"time"
 
 	lua "github.com/yuin/gopher-lua"
+
+	"mintmux/internal/errs"
 )
 
 // mapErr classifies a server error into the result-string vocabulary the Lua
 // surface exposes. We deliberately return plain strings so the Lua API stays
-// stable across error wrapping changes on the Go side.
+// stable across error wrapping changes on the Go side. Recognition is by
+// errors.Is against shared sentinels in internal/errs — no string matching
+// heuristics.
 func mapErr(err error) string {
 	if err == nil {
 		return "OK"
 	}
-	msg := err.Error()
-	switch {
-	case msg == "EBUSY: pane in_chan full":
-		return "EBUSY"
-	}
-	// Heuristic fallbacks for typed errors we recognize from the server.
-	if errors.Is(err, errEBUSY()) {
-		return "EBUSY"
-	}
-	if errors.Is(err, errENOENT()) {
+	if errors.Is(err, errs.ErrPaneNotFound) {
 		return "ENOENT"
+	}
+	// Pane-side error string for in_chan full. Recognized by exact match
+	// (not substring) to keep mapErr's contract tight.
+	if err.Error() == "EBUSY: pane in_chan full" {
+		return "EBUSY"
 	}
 	return "EIO"
 }
-
-// errEBUSY / errENOENT are sentinel-shaped helpers used only to thread typed
-// recognition through mapErr without importing the server package.
-func errEBUSY() error  { return errors.New("EBUSY") }
-func errENOENT() error { return errors.New("ENOENT") }
 
 // pushResult pushes a Lua string result and returns 1.
 func pushResult(L *lua.LState, s string) int {
@@ -145,6 +142,146 @@ func (r *Runtime) luaKillSession(L *lua.LState) int {
 	name := L.CheckString(1)
 	err := r.svr.KillSession(name)
 	return pushResult(L, mapErr(err))
+}
+
+// luaCapturePane: mm.capture_pane(pane_id) -> string | "ENOENT"|"EIO"
+// luaCapturePane: mm.capture_pane(pane_id, max_bytes) -> string | ...
+//
+// Returns the pane's recent scrollback as a Lua string. max_bytes is an
+// optional truncation hint — only the last N bytes are returned when > 0.
+// Errors are returned as result strings so the Lua API matches the rest of
+// the mm.* surface; the actual byte payload is on the success path.
+func (r *Runtime) luaCapturePane(L *lua.LState) int {
+	paneID := uint64(L.CheckInt64(1))
+	maxBytes := 0
+	if L.GetTop() >= 2 {
+		maxBytes = L.CheckInt(2)
+	}
+	data, err := r.svr.CapturePane(paneID, maxBytes)
+	if err != nil {
+		return pushResult(L, mapErr(err))
+	}
+	// Strip \r from PTY output — the PTY line discipline emits \r\n for every
+	// \n (ONLCR). Agents want clean text; raw bytes stay in the ring for
+	// potential future terminal emulation.
+	clean := strings.ReplaceAll(string(data), "\r\n", "\n")
+	clean = strings.ReplaceAll(clean, "\r", "")
+	L.Push(lua.LString(clean))
+	return 1
+}
+
+// luaWaitFor: mm.wait_for(pane_id, pattern, timeout_ms) -> matched_text | "ETIMEDOUT" | "EINVAL"
+//
+// Blocks until pane output matches the Go regex pattern or the deadline fires.
+// On match returns the matched bytes as a Lua string. On timeout returns "ETIMEDOUT".
+// Bad regex returns "EINVAL". Uses the same muSubs lock as cbSubs (no second mutex).
+func (r *Runtime) luaWaitFor(L *lua.LState) int {
+	paneID := uint64(L.CheckInt64(1))
+	pattern := L.CheckString(2)
+	timeoutMS := L.CheckInt(3)
+
+	re, err := regexp.Compile(pattern)
+	if err != nil {
+		return pushResult(L, "EINVAL")
+	}
+
+	wakeup := make(chan string, 1)
+	id := int(r.nextCb.Add(1))
+	entry := &waitForEntry{paneID: paneID, re: re, wakeup: wakeup}
+
+	r.muSubs.Lock()
+	r.waitForSubs[id] = entry
+	r.muSubs.Unlock()
+
+	defer func() {
+		r.muSubs.Lock()
+		delete(r.waitForSubs, id)
+		r.muSubs.Unlock()
+	}()
+
+	deadline := time.NewTimer(time.Duration(timeoutMS) * time.Millisecond)
+	defer deadline.Stop()
+
+	select {
+	case text := <-wakeup:
+		L.Push(lua.LString(text))
+		return 1
+	case <-deadline.C:
+		return pushResult(L, "ETIMEDOUT")
+	}
+}
+
+// luaRun: mm.run(cmd, timeout_ms) -> output, exit_code
+//
+// High-level helper: spawns a session running cmd, waits for the process to
+// exit, captures the scrollback, kills the session, and returns clean output
+// plus the exit code. Blocks for up to timeout_ms milliseconds.
+//
+// On timeout returns ("", -1). On spawn error returns (err_string, -1).
+// Output has \r stripped (PTY ONLCR artefact).
+func (r *Runtime) luaRun(L *lua.LState) int {
+	cmd := L.CheckString(1)
+	timeoutMS := L.CheckInt(2)
+
+	// Register an exit waiter with paneID=0 (any pane) BEFORE spawning so we
+	// can't miss the exit event if the process is very fast.
+	wakeup := make(chan int, 1)
+	id := int(r.nextCb.Add(1))
+	entry := &waitExitEntry{wakeup: wakeup}
+	r.muSubs.Lock()
+	r.waitExitSubs[id] = entry
+	r.muSubs.Unlock()
+	defer func() {
+		r.muSubs.Lock()
+		delete(r.waitExitSubs, id)
+		r.muSubs.Unlock()
+	}()
+
+	// Spawn a uniquely-named session.
+	sessName := fmt.Sprintf("mm-run-%d", r.nextCb.Add(1))
+	if _, err := r.svr.NewSession(sessName, cmd); err != nil {
+		L.Push(lua.LString(mapErr(err)))
+		L.Push(lua.LNumber(-1))
+		return 2
+	}
+
+	// Find the new pane ID and narrow the exit waiter to it.
+	var paneID uint64
+	for _, p := range r.svr.ListPanes() {
+		if p.Session == sessName {
+			paneID = p.ID
+			break
+		}
+	}
+	if paneID != 0 {
+		entry.mu.Lock()
+		entry.paneID = paneID
+		entry.mu.Unlock()
+	}
+
+	// Wait for exit.
+	deadline := time.NewTimer(time.Duration(timeoutMS) * time.Millisecond)
+	defer deadline.Stop()
+
+	var code int
+	select {
+	case code = <-wakeup:
+	case <-deadline.C:
+		_ = r.svr.KillSession(sessName)
+		L.Push(lua.LString(""))
+		L.Push(lua.LNumber(-1))
+		return 2
+	}
+
+	// Capture scrollback and clean up.
+	data, _ := r.svr.CapturePane(paneID, 0)
+	clean := strings.ReplaceAll(string(data), "\r\n", "\n")
+	clean = strings.ReplaceAll(clean, "\r", "")
+	_ = r.svr.KillSession(sessName)
+
+	L.Push(lua.LString(clean))
+	L.Push(lua.LNumber(code))
+	return 2
 }
 
 // luaPing: mm.ping() -> "pong"

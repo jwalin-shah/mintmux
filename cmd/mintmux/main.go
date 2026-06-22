@@ -15,6 +15,7 @@ import (
 	"os/signal"
 	"syscall"
 
+	"mintmux/internal/lua"
 	"mintmux/internal/metrics"
 	"mintmux/internal/server"
 )
@@ -23,6 +24,7 @@ func main() {
 	var (
 		sock    = flag.String("sock", defaultSock(), "unix socket path to listen on")
 		logPath = flag.String("log", "", "log file (default: stderr)")
+		script  = flag.String("script", "", "Lua script to run at startup (optional)")
 	)
 	flag.Parse()
 
@@ -38,6 +40,18 @@ func main() {
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
+
+	luaRT := lua.New(srv, counters)
+	srv.BridgeLua(luaRT)
+	go luaRT.Run(ctx)
+	defer luaRT.Close()
+
+	if *script != "" {
+		if err := luaRT.LoadFile(*script); err != nil {
+			fmt.Fprintln(os.Stderr, "script:", err)
+			os.Exit(1)
+		}
+	}
 
 	if err := srv.Listen(ctx); err != nil {
 		logger.Fatalf("listen: %v", err)

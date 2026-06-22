@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"sync"
+	"time"
 )
 
 // MaxLineBytes caps the size of a single JSONL frame read off the wire.
@@ -27,18 +29,34 @@ var ErrFrameTooLarge = errors.New("proto: frame exceeds MaxLineBytes")
 // access to the underlying writer. Read methods are NOT goroutine-safe and
 // must be called from a single reader goroutine.
 type Frame struct {
-	w  *bufio.Writer
-	mu sync.Mutex // guards w only
-	r  *bufio.Reader
+	w    *bufio.Writer
+	mu   sync.Mutex // guards w only
+	r    *bufio.Reader
+	conn net.Conn // optional back-reference for SetReadDeadline; nil if unknown
 }
 
 // NewFrame wraps a connection. Each Write produces one JSONL line.
-// Each Read consumes one JSONL line.
+// Each Read consumes one JSONL line. If rw also satisfies net.Conn, its
+// read deadline can be set via SetReadDeadline.
 func NewFrame(rw io.ReadWriter) *Frame {
-	return &Frame{
+	f := &Frame{
 		w: bufio.NewWriter(rw),
 		r: bufio.NewReader(rw),
 	}
+	if c, ok := rw.(net.Conn); ok {
+		f.conn = c
+	}
+	return f
+}
+
+// SetReadDeadline applies a deadline to the underlying connection's read
+// side, if the Frame was constructed from a net.Conn. A zero t clears the
+// deadline. Returns nil if no conn is set (e.g. tests using bytes.Buffer).
+func (f *Frame) SetReadDeadline(t time.Time) error {
+	if f.conn == nil {
+		return nil
+	}
+	return f.conn.SetReadDeadline(t)
 }
 
 // WriteEvent encodes ev as a single JSONL line. Mutex scope is reduced

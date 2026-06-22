@@ -5,10 +5,10 @@
 // No embedded raw newlines in string fields (encode as \n).
 // Every envelope carries {"v":1,...} so future versions can negotiate.
 //
-// EVENT kinds: out, exit, overflow, resize, signal, send_ack, ctrl_ack, meta, ping, pong, fatal.
+// EVENT kinds: out, exit, overflow, resize, signal, send_ack, ctrl_ack, meta, ping, pong, fatal, capture.
 // CMD  kinds: hello, new_session, kill_session, attach, subscribe, unsubscribe, send,
 //
-//	resize, signal, new_window, split_pane, kill_pane, list_panes, ping.
+//	resize, signal, new_window, split_pane, kill_pane, list_panes, ping, capture_pane.
 package proto
 
 import (
@@ -65,6 +65,7 @@ type Cmd struct {
 	Env          []string `json:"env,omitempty"`        // new_session: extra env
 	Horizontal   bool     `json:"horizontal,omitempty"` // split_pane
 	SplitPercent int      `json:"pct,omitempty"`        // split_pane
+	Bytes        uint64   `json:"bytes,omitempty"`      // capture_pane: max bytes hint (0 = all)
 }
 
 // ResultCode is the structured error code returned on ctrl_ack and meta errors.
@@ -127,6 +128,13 @@ func ValidateEvent(ev *Event) error {
 	case "meta":
 		// Meta is opaque; presence of Meta any is sufficient.
 		return nil
+	case "capture":
+		// capture carries the pane's recent scrollback in Event.Data; Pane
+		// is required so the client knows which pane this belongs to.
+		if ev.Pane == 0 {
+			return fmt.Errorf("event capture: pane is required")
+		}
+		return nil
 	case "ping", "pong":
 		return nil
 	case "fatal":
@@ -154,10 +162,13 @@ func ValidateCmd(c *Cmd) error {
 			return fmt.Errorf("cmd %s: session is required", c.Kind)
 		}
 		return nil
-	case "subscribe", "unsubscribe", "kill_pane":
+	case "subscribe", "kill_pane":
 		if c.Pane == 0 {
 			return fmt.Errorf("cmd %s: pane is required", c.Kind)
 		}
+		return nil
+	case "unsubscribe":
+		// pane=0 is valid and means "unsubscribe from all subscribed panes".
 		return nil
 	case "send":
 		if c.Pane == 0 {
@@ -168,8 +179,8 @@ func ValidateCmd(c *Cmd) error {
 		if c.Pane == 0 {
 			return fmt.Errorf("cmd resize: pane is required")
 		}
-		if c.Cols == 0 || c.Rows == 0 {
-			return fmt.Errorf("cmd resize: cols/rows must be nonzero")
+		if c.Cols < 2 || c.Rows < 2 {
+			return fmt.Errorf("cmd resize: cols/rows must be at least 2")
 		}
 		return nil
 	case "signal":
@@ -189,6 +200,12 @@ func ValidateCmd(c *Cmd) error {
 		if c.Pane == 0 {
 			return fmt.Errorf("cmd split_pane: pane is required")
 		}
+		return nil
+	case "capture_pane":
+		if c.Pane == 0 {
+			return fmt.Errorf("cmd capture_pane: pane is required")
+		}
+		// Bytes is optional; 0 means "return all bytes".
 		return nil
 	case "ping":
 		return nil
