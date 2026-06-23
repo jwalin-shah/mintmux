@@ -4,7 +4,7 @@
 //
 // Subcommands:
 //
-//	mintmux ctl new-session <name> [--cmd "shell"]
+//	mintmux ctl new-session <name> [--cmd "shell"] [--dir <cwd>]
 //	mintmux ctl kill-session <name>
 //	mintmux ctl list-panes [--session <name>]
 //	mintmux ctl resize <pane-id> --cols N --rows N
@@ -40,6 +40,8 @@ func main() {
 		runKillSession(args)
 	case "list-panes":
 		runListPanes(args)
+	case "capture":
+		runCapture(args)
 	case "resize":
 		runResize(args)
 	case "signal":
@@ -57,7 +59,7 @@ func main() {
 
 func usage() {
 	fmt.Fprintln(os.Stderr, "usage: mintmux ctl <subcommand> [args]")
-	fmt.Fprintln(os.Stderr, "subcommands: new-session, kill-session, list-panes, resize, signal, ping")
+	fmt.Fprintln(os.Stderr, "subcommands: new-session, kill-session, list-panes, capture, resize, signal, ping")
 }
 
 // runOne is the shared dial/send/recv/print loop.
@@ -103,6 +105,12 @@ func runOne(sock string, c *proto.Cmd, readEvents int) {
 			fmt.Println(ev.Result)
 			return
 		}
+		// capture_pane: server sends a "capture" event then ctrl_ack.
+		// Dump the bytes to stdout so callers can pipe them.
+		if ev.Kind == "capture" {
+			os.Stdout.Write(ev.Data)
+			continue
+		}
 		// Non-ack event: print compactly. list-panes uses this to dump panes.
 		fmt.Printf("%s %v\n", ev.Kind, ev.Meta)
 	}
@@ -112,15 +120,16 @@ func runNewSession(args []string) {
 	fs := flag.NewFlagSet("new-session", flag.ContinueOnError)
 	sock := fs.String("sock", "/tmp/mintmux.sock", "unix socket path")
 	cmd := fs.String("cmd", "", "shell command to run in the initial pane")
+	dir := fs.String("dir", "", "working directory for the spawned pane")
 	if err := fs.Parse(args); err != nil {
 		os.Exit(2)
 	}
 	rest := fs.Args()
 	if len(rest) != 1 {
-		fmt.Fprintln(os.Stderr, "usage: new-session <name> [--cmd \"shell\"]")
+		fmt.Fprintln(os.Stderr, "usage: new-session <name> [--cmd \"shell\"] [--dir <cwd>]")
 		os.Exit(2)
 	}
-	runOne(*sock, &proto.Cmd{Kind: "new_session", Session: rest[0], Cmd: *cmd}, 1)
+	runOne(*sock, &proto.Cmd{Kind: "new_session", Session: rest[0], Cmd: *cmd, Dir: *dir}, 1)
 }
 
 func runKillSession(args []string) {
@@ -146,6 +155,21 @@ func runListPanes(args []string) {
 	}
 	// list-panes may return a meta payload + a trailing ctrl_ack.
 	runOne(*sock, &proto.Cmd{Kind: "list_panes", Session: *session}, 32)
+}
+
+func runCapture(args []string) {
+	fs := flag.NewFlagSet("capture", flag.ContinueOnError)
+	sock := fs.String("sock", "/tmp/mintmux.sock", "unix socket path")
+	maxBytes := fs.Uint64("bytes", 0, "max bytes (0 = all)")
+	if err := fs.Parse(args); err != nil {
+		os.Exit(2)
+	}
+	rest := fs.Args()
+	if len(rest) != 1 {
+		fmt.Fprintln(os.Stderr, "usage: capture <pane-id> [--bytes N]")
+		os.Exit(2)
+	}
+	runOne(*sock, &proto.Cmd{Kind: "capture_pane", Pane: parsePane(rest[0]), Bytes: *maxBytes}, 2)
 }
 
 func runResize(args []string) {
