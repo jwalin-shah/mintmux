@@ -118,7 +118,7 @@ func runOne(sock string, c *proto.Cmd, readEvents int) {
 
 func runNewSession(args []string) {
 	fs := flag.NewFlagSet("new-session", flag.ContinueOnError)
-	sock := fs.String("sock", "/tmp/mintmux.sock", "unix socket path")
+	sock := fs.String("sock", defaultSock(), "unix socket path")
 	cmd := fs.String("cmd", "", "shell command to run in the initial pane")
 	dir := fs.String("dir", "", "working directory for the spawned pane")
 	if err := fs.Parse(args); err != nil {
@@ -134,7 +134,7 @@ func runNewSession(args []string) {
 
 func runKillSession(args []string) {
 	fs := flag.NewFlagSet("kill-session", flag.ContinueOnError)
-	sock := fs.String("sock", "/tmp/mintmux.sock", "unix socket path")
+	sock := fs.String("sock", defaultSock(), "unix socket path")
 	if err := fs.Parse(args); err != nil {
 		os.Exit(2)
 	}
@@ -148,7 +148,7 @@ func runKillSession(args []string) {
 
 func runListPanes(args []string) {
 	fs := flag.NewFlagSet("list-panes", flag.ContinueOnError)
-	sock := fs.String("sock", "/tmp/mintmux.sock", "unix socket path")
+	sock := fs.String("sock", defaultSock(), "unix socket path")
 	session := fs.String("session", "", "filter by session name")
 	if err := fs.Parse(args); err != nil {
 		os.Exit(2)
@@ -159,7 +159,7 @@ func runListPanes(args []string) {
 
 func runCapture(args []string) {
 	fs := flag.NewFlagSet("capture", flag.ContinueOnError)
-	sock := fs.String("sock", "/tmp/mintmux.sock", "unix socket path")
+	sock := fs.String("sock", defaultSock(), "unix socket path")
 	maxBytes := fs.Uint64("bytes", 0, "max bytes (0 = all)")
 	if err := fs.Parse(args); err != nil {
 		os.Exit(2)
@@ -174,7 +174,7 @@ func runCapture(args []string) {
 
 func runResize(args []string) {
 	fs := flag.NewFlagSet("resize", flag.ContinueOnError)
-	sock := fs.String("sock", "/tmp/mintmux.sock", "unix socket path")
+	sock := fs.String("sock", defaultSock(), "unix socket path")
 	cols := fs.Uint("cols", 0, "new column count")
 	rows := fs.Uint("rows", 0, "new row count")
 	if err := fs.Parse(args); err != nil {
@@ -190,7 +190,7 @@ func runResize(args []string) {
 
 func runSignal(args []string) {
 	fs := flag.NewFlagSet("signal", flag.ContinueOnError)
-	sock := fs.String("sock", "/tmp/mintmux.sock", "unix socket path")
+	sock := fs.String("sock", defaultSock(), "unix socket path")
 	sig := fs.Int("sig", 0, "signal number (1=HUP, 2=INT, 9=KILL, 15=TERM)")
 	if err := fs.Parse(args); err != nil {
 		os.Exit(2)
@@ -205,11 +205,18 @@ func runSignal(args []string) {
 
 func runPing(args []string) {
 	fs := flag.NewFlagSet("ping", flag.ContinueOnError)
-	sock := fs.String("sock", "/tmp/mintmux.sock", "unix socket path")
+	sock := fs.String("sock", defaultSock(), "unix socket path")
 	if err := fs.Parse(args); err != nil {
 		os.Exit(2)
 	}
 	runOne(*sock, &proto.Cmd{Kind: "ping"}, 1)
+}
+
+func defaultSock() string {
+	if d := os.Getenv("TMPDIR"); d != "" {
+		return d + "/mintmux.sock"
+	}
+	return defaultSock()
 }
 
 // dialUnix opens a unix-domain socket connection.
