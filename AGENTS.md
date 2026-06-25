@@ -1,0 +1,67 @@
+# AGENTS.md — Mintmux
+
+PTY multiplexer in Go. Clients connect over a Unix domain socket, spawn sessions,
+subscribe to pane output, send bytes, resize, and signal. Used by firstmate as the
+window manager backend for all crewmates (replaces tmux).
+
+- **Language/stack:** Go 1.26.4, gopher-lua, no external deps
+- **Default branch:** `main` (local-only project, no remotes)
+- **Socket:** Unix domain socket at `$TMPDIR/mintmux.sock` (or `/tmp/mintmux.sock`)
+
+## Build & Test [tags: build, test]
+
+**Build:**
+```bash
+make build              # produces cmd/mintmux/mintmux (gitignored binary)
+go build ./...          # or direct Go build
+```
+
+**Tests:**
+```bash
+make test               # fast unit suite
+make test-race          # all packages with -race (required before milestone)
+make test-integration   # boot real binary in temp dir, dial unix socket
+make p0-gate            # build + test-race + test-integration (full gate)
+make lint               # golangci-lint (optional, skip if not installed)
+```
+
+## Architecture [tags: architecture, overview]
+
+Four CLI binaries under `cmd/`:
+- `cmd/mintmux` — server daemon; listens on unix socket, dispatches commands, fans out PTY events.
+- `cmd/mm-ctl` — control client: new-session, kill-session, list-panes, capture, resize, signal, ping.
+- `cmd/mm-attach` — interactive attach client.
+- `cmd/mm-send` — send literal text + Enter to a pane.
+
+Internal packages:
+- `internal/proto` — JSONL wire protocol.
+- `internal/pane` — PTY-backed pane: one process per pane, fanout to subscribers.
+- `internal/server` — multiplexer: sessions, panes, client dispatch, Lua bridge.
+- `internal/lua` — gopher-lua runtime; mm.* table; send_blocking waiter table.
+- `internal/errs` — sentinel errors shared across packages.
+
+## Lua Bridge [tags: lua, scripting]
+
+Embedded gopher-lua runtime exposes mm.* functions:
+
+```lua
+result = mm.send_blocking(1, "hi\n", 5000)
+assert(result == "OK")
+```
+
+See internal/lua/lua.go and internal/server/lua_bridge.go. Start with --script <path>.
+
+## Design Invariants [tags: invariants]
+
+- I1: outBuf only receives events from subscribed panes.
+- I6: ctrlIn and outBuf are separate channels; slow data won't stall dispatch.
+- AX-005: sync.Once-protected close is idempotent.
+
+## Known Quirks [tags: quirks]
+
+- No remotes: local-only project.
+- Integration tests are build-tagged: go test -tags integration ./cmd/mintmux/...
+- go 1.26.4 required.
+- macOS first, cross-platform not validated.
+- Socket respects $TMPDIR; mm-ctl was recently fixed to match.
+- No external deps beyond stdlib + gopher-lua.
