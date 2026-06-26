@@ -6,7 +6,7 @@ window manager backend for all crewmates (replaces tmux).
 
 - **Language/stack:** Go 1.26.4, gopher-lua, no external deps
 - **Default branch:** `main` (local-only project, no remotes)
-- **Socket:** Unix domain socket at `$TMPDIR/mintmux.sock` (or `/tmp/mintmux.sock`)
+- **Socket:** Unix domain socket at `/tmp/mintmux-<uid>.sock` (stable path; TMPDIR ignored)
 
 ## Build & Test [tags: build, test]
 
@@ -29,7 +29,7 @@ make lint               # golangci-lint (optional, skip if not installed)
 
 Four CLI binaries under `cmd/`:
 - `cmd/mintmux` — server daemon; listens on unix socket, dispatches commands, fans out PTY events.
-- `cmd/mm-ctl` — control client: new-session, kill-session, list-panes, capture, resize, signal, ping.
+- `cmd/mm-ctl` — control client: new-session, kill-session, kill-pane, list-panes, send, capture, resize, signal, ping.
 - `cmd/mm-attach` — interactive attach client.
 - `cmd/mm-send` — send literal text + Enter to a pane.
 
@@ -38,7 +38,6 @@ Internal packages:
 - `internal/pane` — PTY-backed pane: one process per pane, fanout to subscribers.
 - `internal/server` — multiplexer: sessions, panes, client dispatch, Lua bridge.
 - `internal/lua` — gopher-lua runtime; mm.* table; send_blocking waiter table.
-- `internal/errs` — sentinel errors shared across packages.
 
 ## Lua Bridge [tags: lua, scripting]
 
@@ -63,5 +62,5 @@ See internal/lua/lua.go and internal/server/lua_bridge.go. Start with --script <
 - Integration tests are build-tagged: go test -tags integration ./cmd/mintmux/...
 - go 1.26.4 required.
 - macOS first, cross-platform not validated.
-- Socket respects $TMPDIR; mm-ctl was recently fixed to match.
+- Socket path is `/tmp/mintmux-<uid>.sock`; TMPDIR is intentionally ignored (macOS per-boot random dir).
 - No external deps beyond stdlib + gopher-lua.
