@@ -26,4 +26,4 @@ lint:
 	command -v golangci-lint >/dev/null && golangci-lint run || echo "golangci-lint not installed; skipping"
 
 clean:
-	rm -f cmd/mintmux/mintmux
+	rm -f cmd/mintmux/mintmux cmd/jsonl-watch/jsonl-watch

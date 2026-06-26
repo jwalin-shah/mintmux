@@ -27,11 +27,12 @@ make lint               # golangci-lint (optional, skip if not installed)
 
 ## Architecture [tags: architecture, overview]
 
-Four CLI binaries under `cmd/`:
+Five CLI binaries under `cmd/`:
 - `cmd/mintmux` — server daemon; listens on unix socket, dispatches commands, fans out PTY events.
 - `cmd/mm-ctl` — control client: new-session, kill-session, kill-pane, list-panes, send, capture, resize, signal, ping.
 - `cmd/mm-attach` — interactive attach client.
 - `cmd/mm-send` — send literal text + Enter to a pane.
+- `cmd/jsonl-watch` — polls agent-transcript JSONL files from Cursor, Claude Code, Codex, and OpenCode; emits normalized records to stdout.
 
 Internal packages:
 - `internal/proto` — JSONL wire protocol.
