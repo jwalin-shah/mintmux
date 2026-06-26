@@ -14,6 +14,7 @@ package proto
 import (
 	"fmt"
 	"os"
+	"strings"
 )
 
 // Version is the wire-protocol version this package implements.
@@ -160,6 +161,23 @@ func ValidateEvent(ev *Event) error {
 func ValidateCmd(c *Cmd) error {
 	if c.V != Version {
 		return fmt.Errorf("cmd version %d != %d", c.V, Version)
+	}
+	if len(c.Session) > 256 {
+		return fmt.Errorf("cmd session name too long")
+	}
+	if strings.ContainsAny(c.Session, "\x00\n\r") {
+		return fmt.Errorf("cmd session name contains illegal character")
+	}
+	if len(c.Cmd) > 4096 {
+		return fmt.Errorf("cmd too long")
+	}
+	if len(c.Dir) > 4096 {
+		return fmt.Errorf("cmd dir too long")
+	}
+	for _, env := range c.Env {
+		if len(env) > 4096 {
+			return fmt.Errorf("cmd env too long")
+		}
 	}
 	switch c.Kind {
 	case "hello":

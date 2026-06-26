@@ -17,6 +17,7 @@ import (
 	"os"
 	"sync"
 	"sync/atomic"
+	"syscall"
 
 	"mintmux/internal/metrics"
 	"mintmux/internal/pane"
@@ -68,13 +69,14 @@ func (s *Server) Listen(ctx context.Context) error {
 	if s.listener != nil {
 		return errors.New("server: already listening")
 	}
+
+	_ = os.Remove(s.Sock)
+	oldUmask := syscall.Umask(0077)
+	defer syscall.Umask(oldUmask)
+
 	ln, err := net.Listen("unix", s.Sock)
 	if err != nil {
 		return fmt.Errorf("listen unix %q: %w", s.Sock, err)
-	}
-	if err := os.Chmod(s.Sock, 0o600); err != nil {
-		_ = ln.Close()
-		return fmt.Errorf("chmod socket: %w", err)
 	}
 	s.listener = ln
 	return nil
@@ -179,6 +181,11 @@ func (s *Server) closeListener() {
 }
 
 func (s *Server) handleConn(conn net.Conn) {
+	if err := verifyConnUID(conn); err != nil {
+		fmt.Fprintf(os.Stderr, "Unauthorized connection attempt rejected: %v\n", err)
+		_ = conn.Close()
+		return
+	}
 	c := newClient(s, conn)
 	s.registerClient(c)
 	defer s.unregisterClient(c)
