@@ -6,7 +6,9 @@
 //
 //	mintmux ctl new-session <name> [--cmd "shell"] [--dir <cwd>]
 //	mintmux ctl kill-session <name>
+//	mintmux ctl kill-pane <pane-id>
 //	mintmux ctl list-panes [--session <name>]
+//	mintmux ctl send <pane-id> <text>
 //	mintmux ctl resize <pane-id> --cols N --rows N
 //	mintmux ctl signal <pane-id> --sig N
 //	mintmux ctl ping
@@ -38,8 +40,12 @@ func main() {
 		runNewSession(args)
 	case "kill-session":
 		runKillSession(args)
+	case "kill-pane":
+		runKillPane(args)
 	case "list-panes":
 		runListPanes(args)
+	case "send":
+		runSend(args)
 	case "capture":
 		runCapture(args)
 	case "resize":
@@ -59,7 +65,7 @@ func main() {
 
 func usage() {
 	fmt.Fprintln(os.Stderr, "usage: mintmux ctl <subcommand> [args]")
-	fmt.Fprintln(os.Stderr, "subcommands: new-session, kill-session, list-panes, capture, resize, signal, ping")
+	fmt.Fprintln(os.Stderr, "subcommands: new-session, kill-session, kill-pane, list-panes, send, capture, resize, signal, ping")
 }
 
 // runOne is the shared dial/send/recv/print loop.
@@ -201,6 +207,39 @@ func runSignal(args []string) {
 		os.Exit(2)
 	}
 	runOne(*sock, &proto.Cmd{Kind: "signal", Pane: parsePane(rest[0]), Sig: *sig}, 1)
+}
+
+func runKillPane(args []string) {
+	fs := flag.NewFlagSet("kill-pane", flag.ContinueOnError)
+	sock := fs.String("sock", defaultSock(), "unix socket path")
+	if err := fs.Parse(args); err != nil {
+		os.Exit(2)
+	}
+	rest := fs.Args()
+	if len(rest) != 1 {
+		fmt.Fprintln(os.Stderr, "usage: kill-pane <pane-id>")
+		os.Exit(2)
+	}
+	runOne(*sock, &proto.Cmd{Kind: "kill_pane", Pane: parsePane(rest[0])}, 1)
+}
+
+func runSend(args []string) {
+	fs := flag.NewFlagSet("send", flag.ContinueOnError)
+	sock := fs.String("sock", defaultSock(), "unix socket path")
+	noNewline := fs.Bool("no-newline", false, "omit trailing newline")
+	if err := fs.Parse(args); err != nil {
+		os.Exit(2)
+	}
+	rest := fs.Args()
+	if len(rest) < 2 {
+		fmt.Fprintln(os.Stderr, "usage: send <pane-id> <text>")
+		os.Exit(2)
+	}
+	text := strings.Join(rest[1:], " ")
+	if !*noNewline {
+		text += "\n"
+	}
+	runOne(*sock, &proto.Cmd{Kind: "send", Pane: parsePane(rest[0]), Data: []byte(text)}, 1)
 }
 
 func runPing(args []string) {
