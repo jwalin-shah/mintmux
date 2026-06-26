@@ -21,7 +21,7 @@ import (
 
 func main() {
 	var (
-		sock = flag.String("sock", "/tmp/mintmux.sock", "unix socket path")
+		sock = flag.String("sock", proto.DefaultSock(), "unix socket path")
 		pane = flag.Uint64("pane", 0, "pane id (required)")
 		data = flag.String("data", "", "payload bytes (supports \\xNN hex escapes)")
 		noNL = flag.Bool("no-newline", false, "do not append \\n to the payload")

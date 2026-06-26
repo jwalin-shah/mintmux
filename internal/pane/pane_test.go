@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"mintmux/internal/metrics"
+	"mintmux/internal/proto"
 )
 
 // drain reads events from sub.Out until either:
@@ -16,9 +17,9 @@ import (
 //
 // Returns the events collected. Intended for use inside the test goroutine
 // with time.After-based deadlines (never t.Fatal inside the drainer).
-func drainFor(sub *Sub, d time.Duration) []*Event {
+func drainFor(sub *Sub, d time.Duration) []*proto.Event {
 	deadline := time.After(d)
-	var out []*Event
+	var out []*proto.Event
 	for {
 		select {
 		case ev := <-sub.Out:
@@ -119,7 +120,7 @@ func TestT_PaneFIFO(t *testing.T) {
 	sub := p.Subscribe(7)
 
 	// Collect "out" events until exit.
-	var outEvents []*Event
+	var outEvents []*proto.Event
 	deadline := time.After(5 * time.Second)
 loop:
 	for {

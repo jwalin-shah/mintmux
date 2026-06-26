@@ -30,7 +30,8 @@ type Client struct {
 	frame  *proto.Frame // write path; mutex-guarded inside Frame
 	server *Server
 
-	outBuf chan *proto.Event // buffered 1024 (data + control replies)
+	outBuf chan *proto.Event // buffered 1024 (data plane only, I6)
+	ackBuf chan *proto.Event // buffered 16 (control plane priority, I6)
 	ctrlIn chan *proto.Cmd   // buffered 64 (control plane only, I6)
 
 	subsMu       sync.Mutex
@@ -56,6 +57,7 @@ func newClient(s *Server, conn net.Conn) *Client {
 		frame:      proto.NewFrame(conn),
 		server:     s,
 		outBuf:     make(chan *proto.Event, outBufCap),
+		ackBuf:     make(chan *proto.Event, 16),
 		ctrlIn:     make(chan *proto.Cmd, ctrlInCap),
 		subs:       map[uint64]*pane.Sub{},
 		forwarders: map[uint64]chan struct{}{},
@@ -129,12 +131,30 @@ func (c *Client) readLoop() {
 	}
 }
 
-// writeLoop drains outBuf to the conn via Frame.WriteEvent. Never blocks
-// on the conn (Frame.WriteEvent flushes synchronously); never blocks on
-// outBuf because the select falls through to the done case.
+// writeLoop drains ackBuf (priority, I6) then outBuf to the conn.
+// ackBuf is checked non-blockingly before every outBuf read so control
+// acks never queue behind data events.
 func (c *Client) writeLoop() {
 	for {
+		// I6: drain any pending acks before reading data events.
 		select {
+		case ev := <-c.ackBuf:
+			if ev != nil {
+				if err := c.frame.WriteEvent(ev); err != nil {
+					return
+				}
+			}
+			continue
+		default:
+		}
+		// Block on both channels; ackBuf gets priority when both are ready.
+		select {
+		case ev := <-c.ackBuf:
+			if ev != nil {
+				if err := c.frame.WriteEvent(ev); err != nil {
+					return
+				}
+			}
 		case ev := <-c.outBuf:
 			if ev == nil {
 				continue
@@ -215,14 +235,12 @@ func (c *Client) forwardEvents(paneID uint64, sub *pane.Sub, done <-chan struct{
 	}
 }
 
-// deliverPaneEvent converts a pane.Event into a proto.Event and pushes
-// to outBuf. Non-blocking: on overflow, increments EventsDropped and
-// best-effort enqueues an overflow event. Marks sub.Dead if even the
-// overflow cannot be enqueued.
-func (c *Client) deliverPaneEvent(sub *pane.Sub, ev *pane.Event) {
-	pe := convertPaneEvent(ev)
+// deliverPaneEvent pushes a proto.Event to outBuf. Non-blocking: on
+// overflow, increments EventsDropped and best-effort enqueues an overflow
+// event. Marks sub.Dead if even the overflow cannot be enqueued.
+func (c *Client) deliverPaneEvent(sub *pane.Sub, ev *proto.Event) {
 	select {
-	case c.outBuf <- pe:
+	case c.outBuf <- ev:
 		if c.server.Counters != nil {
 			c.server.Counters.EventsDelivered.Add(1)
 		}
@@ -241,30 +259,14 @@ func (c *Client) deliverPaneEvent(sub *pane.Sub, ev *pane.Event) {
 	}
 }
 
-// convertPaneEvent maps the internal pane.Event shape to the wire
-// proto.Event shape. Field names match exactly.
-func convertPaneEvent(ev *pane.Event) *proto.Event {
-	return &proto.Event{
-		V:       1,
-		Kind:    ev.Kind,
-		Pane:    ev.Pane,
-		Seq:     ev.Seq,
-		Data:    ev.Data,
-		Cols:    ev.Cols,
-		Rows:    ev.Rows,
-		Sig:     ev.Sig,
-		Code:    ev.Code,
-		Dropped: ev.Dropped,
-		Client:  ev.Client,
-	}
-}
-
 // subscribePane adds the client to a pane's subscriber list and starts a
 // forwarder goroutine. Idempotent: returns true if already subscribed.
+// On first subscribe, replays current scrollback as a capture event so the
+// client immediately sees existing pane content without a separate capture_pane.
 func (c *Client) subscribePane(p *pane.Pane) bool {
 	c.subsMu.Lock()
-	defer c.subsMu.Unlock()
 	if _, ok := c.subs[p.ID]; ok {
+		c.subsMu.Unlock()
 		return true
 	}
 	sub := p.Subscribe(c.ID)
@@ -273,6 +275,18 @@ func (c *Client) subscribePane(p *pane.Pane) bool {
 	c.forwarders[p.ID] = done
 	c.forwardersWg.Add(1)
 	go c.forwardEvents(p.ID, sub, done)
+	c.subsMu.Unlock()
+
+	// Replay existing scrollback to the new subscriber. sendEvent is
+	// non-blocking so this is safe to call without subsMu.
+	if data := p.ScrollbackBytes(); len(data) > 0 {
+		c.sendEvent(&proto.Event{
+			V:    1,
+			Kind: "capture",
+			Pane: p.ID,
+			Data: data,
+		})
+	}
 	return true
 }
 

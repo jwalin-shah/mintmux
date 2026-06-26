@@ -213,10 +213,7 @@ func runPing(args []string) {
 }
 
 func defaultSock() string {
-	if d := os.Getenv("TMPDIR"); d != "" {
-		return d + "/mintmux.sock"
-	}
-	return defaultSock()
+	return proto.DefaultSock()
 }
 
 // dialUnix opens a unix-domain socket connection.

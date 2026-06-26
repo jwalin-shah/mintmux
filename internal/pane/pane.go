@@ -25,7 +25,14 @@ import (
 	"github.com/creack/pty"
 
 	"mintmux/internal/metrics"
+
+	"mintmux/internal/proto"
 )
+
+// ErrPaneNotFound is returned when a caller references a pane id that
+// the server does not currently know about. It is the canonical signal
+// for "unknown pane" across the wire, Lua, and any future bridge.
+var ErrPaneNotFound = errors.New("ENOENT: pane not found")
 
 // InChanCap is the per-pane send-buffer capacity. Matches pseudocode.md.
 const InChanCap = 64
@@ -57,9 +64,9 @@ type Send struct {
 // event channel, and a per-sub ring of recent raw bytes (I4).
 type Sub struct {
 	ID   uint64
-	Out  chan *Event // buffered SubBufCap
-	Ring Ring        // bounded ring of recent bytes
-	Dead atomic.Bool // set when dispatcher gives up on this sub
+	Out  chan *proto.Event // buffered SubBufCap
+	Ring Ring              // bounded ring of recent bytes
+	Dead atomic.Bool       // set when dispatcher gives up on this sub
 }
 
 // Pane is a child process attached to a PTY.
@@ -99,20 +106,6 @@ type Pane struct {
 	// on the PTY). It is NOT called when Close() drives the teardown. The
 	// callback runs on the reader goroutine; it must not acquire pane locks.
 	OnExit func(*Pane)
-}
-
-// Event is the wire-level event (subset of proto.Event; sent to dispatcher).
-type Event struct {
-	Pane    uint64
-	Kind    string // out|exit|overflow|resize|signal|send_ack
-	Seq     uint64
-	Data    []byte
-	Cols    uint16
-	Rows    uint16
-	Sig     int
-	Code    int    // exit
-	Dropped uint64 // overflow
-	Client  uint64 // for send_ack
 }
 
 // Config controls pane construction.
@@ -193,7 +186,7 @@ func (p *Pane) Subscribe(clientID uint64) *Sub {
 	}
 	s := &Sub{
 		ID:   clientID,
-		Out:  make(chan *Event, SubBufCap),
+		Out:  make(chan *proto.Event, SubBufCap),
 		Ring: NewRing(RingBytes),
 	}
 	p.subs[clientID] = s
@@ -299,7 +292,7 @@ func (p *Pane) reader() {
 			// MUST copy — buf is reused on next iteration.
 			data := make([]byte, n)
 			copy(data, buf[:n])
-			ev := &Event{Pane: p.ID, Kind: "out", Seq: seq, Data: data}
+			ev := &proto.Event{Pane: p.ID, Kind: "out", Seq: seq, Data: data}
 			p.fanout(ev)
 			// Scrollback is written from the same goroutine AFTER fanout so
 			// the pane-wide capture sees every byte in the same order the
@@ -317,7 +310,7 @@ func (p *Pane) reader() {
 			waitStatus := p.reap()
 			p.exitCode.Store(int32(waitStatus))
 			seq := p.outSeq.Add(1)
-			p.fanout(&Event{
+			p.fanout(&proto.Event{
 				Pane: p.ID, Kind: "exit", Seq: seq,
 				Code: waitStatus,
 			})
@@ -344,14 +337,14 @@ func (p *Pane) writer() {
 			if err != nil {
 				// emit send_ack with error result so observers learn.
 				seq := p.outSeq.Add(1)
-				p.fanout(&Event{
+				p.fanout(&proto.Event{
 					Pane: p.ID, Kind: "send_ack", Seq: seq,
 					Client: msg.From, Data: []byte("EIO"),
 				})
 				continue
 			}
 			seq := p.outSeq.Add(1)
-			p.fanout(&Event{
+			p.fanout(&proto.Event{
 				Pane: p.ID, Kind: "send_ack", Seq: seq,
 				Client: msg.From, Data: []byte("OK"),
 			})
@@ -361,7 +354,7 @@ func (p *Pane) writer() {
 				p.counters.PaneResizesRejected.Add(1)
 			} else {
 				seq := p.outSeq.Add(1)
-				p.fanout(&Event{
+				p.fanout(&proto.Event{
 					Pane: p.ID, Kind: "resize", Seq: seq,
 					Cols: msg.Cols, Rows: msg.Rows,
 				})
@@ -376,7 +369,7 @@ func (p *Pane) writer() {
 				}
 			}
 			seq := p.outSeq.Add(1)
-			p.fanout(&Event{
+			p.fanout(&proto.Event{
 				Pane: p.ID, Kind: "signal", Seq: seq, Sig: msg.Sig,
 			})
 		}
@@ -390,7 +383,7 @@ func (p *Pane) writer() {
 // to enqueue an overflow event AFTER marking the sub Dead, so the overflow
 // event itself took the default path. We now try enqueue first and only
 // mark the sub Dead if even the overflow event can't be delivered.
-func (p *Pane) fanout(ev *Event) {
+func (p *Pane) fanout(ev *proto.Event) {
 	p.counters.EventsEmitted.Add(1)
 	p.muSubs.RLock()
 	defer p.muSubs.RUnlock()
@@ -407,7 +400,7 @@ func (p *Pane) fanout(ev *Event) {
 		default:
 			p.counters.EventsDropped.Add(1)
 			dropped := uint64(1)
-			overflow := &Event{Pane: p.ID, Kind: "overflow", Dropped: dropped}
+			overflow := &proto.Event{Pane: p.ID, Kind: "overflow", Dropped: dropped}
 			select {
 			case s.Out <- overflow:
 				p.counters.EventsDelivered.Add(1)

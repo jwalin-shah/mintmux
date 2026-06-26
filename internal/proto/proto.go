@@ -13,10 +13,20 @@ package proto
 
 import (
 	"fmt"
+	"os"
 )
 
 // Version is the wire-protocol version this package implements.
 const Version = 1
+
+// DefaultSock returns the default Unix socket path shared by the mintmux
+// server and all clients. Uses /tmp/mintmux-<uid>.sock — stable across
+// reboots for a given user. TMPDIR is intentionally ignored: on macOS it
+// is a per-boot random temp dir, which breaks reconnects after restart.
+// Override via the -sock flag. All binaries must agree on this path.
+func DefaultSock() string {
+	return fmt.Sprintf("/tmp/mintmux-%d.sock", os.Getuid())
+}
 
 // Envelope is the outer wrapper. Every frame on the wire is one of these.
 // Discriminate via Kind. The wrapper is for FUTURE format negotiation

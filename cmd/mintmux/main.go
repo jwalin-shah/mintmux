@@ -17,6 +17,7 @@ import (
 
 	"mintmux/internal/lua"
 	"mintmux/internal/metrics"
+	"mintmux/internal/proto"
 	"mintmux/internal/server"
 )
 
@@ -64,10 +65,7 @@ func main() {
 }
 
 func defaultSock() string {
-	if d := os.Getenv("TMPDIR"); d != "" {
-		return d + "mintmux.sock"
-	}
-	return "/tmp/mintmux.sock"
+	return proto.DefaultSock()
 }
 
 func openLogger(path string) (*log.Logger, func(), error) {

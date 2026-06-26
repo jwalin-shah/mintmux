@@ -51,6 +51,9 @@ type Runtime struct {
 	// WaitGroup before closing cbCh, which prevents the race where a
 	// forwarder is mid-chansend when Close runs.
 	dispatchWg sync.WaitGroup
+	// shutdown is closed by Close to unblock any luaSendBlocking waiters
+	// that are mid-select. Without this they would leak until their timeout.
+	shutdown chan struct{}
 }
 
 // callbackEntry is a registered on_event handler. A nil LFunction means the
@@ -121,6 +124,7 @@ func New(svr LuaServer, c *metrics.Counters) *Runtime {
 		cbSubs:       map[int]*callbackEntry{},
 		waitForSubs:  map[int]*waitForEntry{},
 		waitExitSubs: map[int]*waitExitEntry{},
+		shutdown:     make(chan struct{}),
 	}
 	r.registerMM()
 	return r
@@ -340,13 +344,28 @@ func (r *Runtime) dispatchOne(ev *CallbackMsg) {
 func (r *Runtime) Close() {
 	r.closeOnce.Do(func() {
 		r.closed.Store(true) // must be set before Wait so Dispatch's second check sees it
-		r.dispatchWg.Wait()  // drain producers that passed the first closed check before us
+		close(r.shutdown)    // unblock any luaSendBlocking waiters mid-select
+
+		r.dispatchWg.Wait() // drain producers that passed the first closed check before us
 		close(r.cbCh)
-		r.mu.Lock()
-		if r.L != nil {
-			r.L.Close()
+
+		// Close the Lua state with a timeout. gopher-lua only checks context
+		// at OP_CALL boundaries, so a tight `while true do end` loop never
+		// yields — dispatchOne may hold r.mu indefinitely. After 500ms we
+		// give up and let the GC collect the LState rather than deadlocking.
+		closeDone := make(chan struct{})
+		go func() {
+			r.mu.Lock()
+			if r.L != nil {
+				r.L.Close()
+			}
+			r.mu.Unlock()
+			close(closeDone)
+		}()
+		select {
+		case <-closeDone:
+		case <-time.After(500 * time.Millisecond):
 		}
-		r.mu.Unlock()
 	})
 }
 

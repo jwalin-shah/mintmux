@@ -72,7 +72,7 @@ func (s *Server) BridgeLua(rt *lua.Runtime) {
 }
 
 // subscribeLua registers a per-pane subscriber for runtime index rtIdx and
-// starts a forwarder goroutine that converts pane.Event → lua.CallbackMsg
+// starts a forwarder goroutine that converts proto.Event → lua.CallbackMsg
 // and calls rt.Dispatch. The forwarder exits on:
 //
 //   - the per-forwarder done channel (closed by unregisterPane or
@@ -105,7 +105,7 @@ func (s *Server) subscribeLua(p *pane.Pane, rtIdx int) {
 }
 
 // forwardLua drains sub.Out and forwards each event into rt. It is the
-// single ingress that turns pane.Event into lua.CallbackMsg. We map fields
+// single ingress that turns proto.Event into lua.CallbackMsg. We map fields
 // 1:1; events the Lua runtime does not currently surface (e.g. "overflow")
 // are still delivered so user scripts can observe them via on_event.
 func (s *Server) forwardLua(p *pane.Pane, rt *lua.Runtime, sub *pane.Sub, done <-chan struct{}) {

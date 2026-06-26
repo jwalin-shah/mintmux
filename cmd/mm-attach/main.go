@@ -29,7 +29,7 @@ import (
 
 func main() {
 	var (
-		sock    = flag.String("sock", "/tmp/mintmux.sock", "unix socket path")
+		sock    = flag.String("sock", proto.DefaultSock(), "unix socket path")
 		session = flag.String("session", "", "session name (required)")
 		detach  = flag.Bool("detach", false, "don't kill the session on EOF")
 	)

@@ -24,20 +24,6 @@ type Window struct {
 	focused int
 }
 
-// snapshot returns a flat list of (window, pane) pairs in stable order.
-// Caller does not need to hold any lock; this acquires Session.mu.
-func (sess *Session) snapshot() []windowPane {
-	sess.mu.RLock()
-	defer sess.mu.RUnlock()
-	var out []windowPane
-	for _, w := range sess.Windows {
-		for _, p := range w.Panes {
-			out = append(out, windowPane{w: w, p: p})
-		}
-	}
-	return out
-}
-
 // addWindow appends a window. Caller does not need to hold any lock.
 func (sess *Session) addWindow(w *Window) {
 	sess.mu.Lock()
@@ -70,8 +56,26 @@ func (sess *Session) removePaneAt(w *Window, idx int) bool {
 	return true
 }
 
-// windowPane is a snapshot pair used by callers that iterate the session.
-type windowPane struct {
-	w *Window
-	p *pane.Pane
+// eachPane calls fn for every (pane, windowID) in the session, holding
+// sess.mu.RLock for the duration.
+func (sess *Session) eachPane(fn func(*pane.Pane, uint64)) {
+	sess.mu.RLock()
+	defer sess.mu.RUnlock()
+	for _, w := range sess.Windows {
+		for _, p := range w.Panes {
+			fn(p, w.ID)
+		}
+	}
+}
+
+// Panes returns a flat list of every pane in the session. Holds
+// sess.mu.RLock during collection.
+func (sess *Session) Panes() []*pane.Pane {
+	sess.mu.RLock()
+	defer sess.mu.RUnlock()
+	var out []*pane.Pane
+	for _, w := range sess.Windows {
+		out = append(out, w.Panes...)
+	}
+	return out
 }

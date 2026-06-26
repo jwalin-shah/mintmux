@@ -7,22 +7,19 @@ package server
 
 import (
 	"errors"
+	"fmt"
 
-	"mintmux/internal/errs"
 	"mintmux/internal/lua"
 	"mintmux/internal/pane"
+	"mintmux/internal/proto"
 )
 
 // applyPane looks up paneID and enqueues msg on its in_chan. Returns
-// (true, nil) on enqueue; (false, err) otherwise. err is one of:
-//
-//	errs.ErrPaneNotFound  — unknown pane id
-//	"errors.New(...EBUSY: pane in_chan full)" — backpressure
-//	"errors.New(\"pane closed\")" — pane already torn down
+// (true, nil) on enqueue; (false, err) otherwise.
 func (s *Server) applyPane(paneID uint64, msg pane.Send) (bool, error) {
 	p, ok := s.paneByID(paneID)
 	if !ok {
-		return false, errs.ErrPaneNotFound
+		return false, pane.ErrPaneNotFound
 	}
 	if err := p.Send(msg); err != nil {
 		return false, err
@@ -30,9 +27,7 @@ func (s *Server) applyPane(paneID uint64, msg pane.Send) (bool, error) {
 	return true, nil
 }
 
-// SendPane is the Lua-bound entry for mm.send / mm.send_blocking. The Lua
-// origin (from == 0) is recorded on the pane.Send so observers see From=0
-// in the resulting send_ack event.
+// SendPane is the Lua-bound entry for mm.send / mm.send_blocking.
 func (s *Server) SendPane(paneID, from uint64, data []byte) error {
 	ok, err := s.applyPane(paneID, pane.Send{
 		Kind: "send",
@@ -58,8 +53,7 @@ func (s *Server) ResizePane(paneID uint64, cols, rows uint16) error {
 	return nil
 }
 
-// SignalPane is the Lua-bound entry for mm.signal. The actual signal
-// dispatch is in pane.writer; here we just enqueue the request.
+// SignalPane is the Lua-bound entry for mm.signal.
 func (s *Server) SignalPane(paneID uint64, sig int) error {
 	ok, err := s.applyPane(paneID, pane.Send{
 		Kind: "signal",
@@ -71,9 +65,7 @@ func (s *Server) SignalPane(paneID uint64, sig int) error {
 	return nil
 }
 
-// ListPanes returns a snapshot of every live pane in every session. The
-// snapshot is read under Server.mu + per-session mu in stable order; the
-// returned slice is safe to retain but the underlying *pane.Pane is live.
+// ListPanes returns a snapshot of every live pane in every session.
 func (s *Server) ListPanes() []lua.PaneInfo {
 	s.mu.RLock()
 	sessions := make([]*Session, 0, len(s.Sessions))
@@ -84,59 +76,61 @@ func (s *Server) ListPanes() []lua.PaneInfo {
 
 	var out []lua.PaneInfo
 	for _, sess := range sessions {
-		sess.mu.RLock()
-		for _, w := range sess.Windows {
-			for _, p := range w.Panes {
-				out = append(out, lua.PaneInfo{
-					ID:      p.ID,
-					Session: sess.Name,
-					Command: p.Command,
-				})
-			}
-		}
-		sess.mu.RUnlock()
+		sess.eachPane(func(p *pane.Pane, _ uint64) {
+			out = append(out, lua.PaneInfo{
+				ID:      p.ID,
+				Session: sess.Name,
+				Command: p.Command,
+			})
+		})
 	}
 	return out
 }
 
-// NewSession is the Lua-bound entry for mm.new_session. It mirrors
-// dispatcher.go's "new_session" case but does NOT send a ctrl_ack — the
-// Lua caller awaits the result directly from the returned (name, error).
+// allocSession reserves a session, generating an anon name if name is empty.
+// Returns (session, ok, errorReason). Caller must registerSession and add panes.
 //
-// Counter wiring (AX-009/AX-010): every successful Spawn increments
-// PanesCreated inside pane.Spawn; failed Spawn increments PaneSpawnFailures.
-// The duplicate-name check uses sessionByName which is the same source of
-// truth the wire path uses, so wire and Lua paths cannot disagree.
-func (s *Server) NewSession(name, cmd string) (string, error) {
+// Note: the wire path (dispatcher.go new_session) always spawns a pane even
+// when cmd is empty (pane.Spawn defaults to SHELL). The Lua path (NewSession)
+// skips spawning when cmd is "" — the session exists with zero panes so scripts
+// can add panes lazily. Both paths call allocSession and differ only in the
+// spawn decision.
+func (s *Server) allocSession(name string) (*Session, bool, string) {
 	if name == "" {
 		name = "anon"
 		for i := uint64(1); ; i++ {
-			candidate := "anon"
-			// first collision: "anon"; subsequent: "anon-2", "anon-3", ...
-			if i == 1 {
-				candidate = "anon"
-			} else {
-				// build manually; fmt.Sprintf allocates per call which is
-				// fine — these are rare.
-				candidate = anonName(i)
+			if i > 1 {
+				name = fmt.Sprintf("anon-%d", i)
 			}
-			if _, exists := s.sessionByName(candidate); !exists {
-				name = candidate
+			if _, exists := s.sessionByName(name); !exists {
 				break
 			}
 		}
 	}
-	if _, exists := s.sessionByName(name); exists {
-		return "", errors.New("EACCES: session already exists")
+	if err := validateSessionName(name); err != nil {
+		return nil, false, proto.ResultEINVAL
 	}
-	sess := &Session{
-		ID:   s.nextSession.Add(1),
-		Name: name,
+	if _, exists := s.sessionByName(name); exists {
+		return nil, false, proto.ResultEACCES
+	}
+	return &Session{ID: s.nextSession.Add(1), Name: name}, true, ""
+}
+
+// NewSession is the Lua-bound entry for mm.new_session. It mirrors
+// dispatcher.go's "new_session" case but does NOT send a ctrl_ack — the
+// Lua caller awaits the result directly.
+//
+// When cmd is "" the session is created with no panes (unlike the wire path
+// which always spawns a shell). This lets Lua scripts build sessions lazily.
+func (s *Server) NewSession(name, cmd string) (string, error) {
+	sess, ok, errStr := s.allocSession(name)
+	if !ok {
+		return "", errors.New("EACCES: " + errStr)
 	}
 	if cmd != "" {
 		p, err := pane.Spawn(pane.Config{
 			ID:       s.nextPane.Add(1),
-			Session:  name,
+			Session:  sess.Name,
 			Command:  cmd,
 			Cols:     80,
 			Rows:     24,
@@ -150,37 +144,14 @@ func (s *Server) NewSession(name, cmd string) (string, error) {
 		s.registerPane(p)
 	}
 	s.registerSession(sess)
-	return name, nil
+	return sess.Name, nil
 }
 
-// anonName produces "anon-N" for N >= 2, "anon" for N == 1.
-func anonName(n uint64) string {
-	if n == 1 {
-		return "anon"
-	}
-	// decimal representation without fmt to keep this tiny
-	const digits = "0123456789"
-	var buf [20]byte
-	i := len(buf)
-	for n > 0 {
-		i--
-		buf[i] = digits[n%10]
-		n /= 10
-	}
-	return "anon-" + string(buf[i:])
-}
-
-// CapturePane is the Lua-bound entry for mm.capture_pane. Returns the pane's
-// recent scrollback bytes; maxBytes <= 0 returns the full ring, otherwise
-// the last maxBytes bytes (matching tmux's capture-pane -E semantics).
-//
-// The wire path (dispatcher.go "capture_pane") uses p.ScrollbackBytes
-// directly without going through this method, but they share the same
-// underlying buffer so the two ingress paths cannot disagree.
+// CapturePane is the Lua-bound entry for mm.capture_pane.
 func (s *Server) CapturePane(paneID uint64, maxBytes int) ([]byte, error) {
 	p, ok := s.paneByID(paneID)
 	if !ok {
-		return nil, errs.ErrPaneNotFound
+		return nil, pane.ErrPaneNotFound
 	}
 	data := p.ScrollbackBytes()
 	if maxBytes > 0 && len(data) > maxBytes {
@@ -189,19 +160,13 @@ func (s *Server) CapturePane(paneID uint64, maxBytes int) ([]byte, error) {
 	return data, nil
 }
 
-// KillSession is the Lua-bound entry for mm.kill_session. Mirrors
-// dispatcher.go's "kill_session" case without ctrl_ack.
+// KillSession is the Lua-bound entry for mm.kill_session.
 func (s *Server) KillSession(name string) error {
 	sess, ok := s.sessionByName(name)
 	if !ok {
-		return errs.ErrPaneNotFound
+		return pane.ErrPaneNotFound
 	}
-	sess.mu.RLock()
-	var toClose []*pane.Pane
-	for _, w := range sess.Windows {
-		toClose = append(toClose, w.Panes...)
-	}
-	sess.mu.RUnlock()
+	toClose := sess.Panes()
 	for _, p := range toClose {
 		s.stopForwardersForPane(p.ID)
 		p.Close()
@@ -211,6 +176,5 @@ func (s *Server) KillSession(name string) error {
 	return nil
 }
 
-// Compile-time guard: *Server must satisfy lua.LuaServer. If a method is
-// removed or its signature changes, this line fails to compile.
+// Compile-time guard: *Server must satisfy lua.LuaServer.
 var _ lua.LuaServer = (*Server)(nil)

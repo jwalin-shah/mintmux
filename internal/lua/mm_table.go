@@ -9,19 +9,19 @@ import (
 
 	lua "github.com/yuin/gopher-lua"
 
-	"mintmux/internal/errs"
+	"mintmux/internal/pane"
 )
 
 // mapErr classifies a server error into the result-string vocabulary the Lua
 // surface exposes. We deliberately return plain strings so the Lua API stays
 // stable across error wrapping changes on the Go side. Recognition is by
-// errors.Is against shared sentinels in internal/errs — no string matching
+// errors.Is against the shared sentinel pane.ErrPaneNotFound
 // heuristics.
 func mapErr(err error) string {
 	if err == nil {
 		return "OK"
 	}
-	if errors.Is(err, errs.ErrPaneNotFound) {
+	if errors.Is(err, pane.ErrPaneNotFound) {
 		return "ENOENT"
 	}
 	// Pane-side error string for in_chan full. Recognized by exact match
@@ -91,6 +91,8 @@ func (r *Runtime) luaSendBlocking(L *lua.LState) int {
 		return pushResult(L, "OK")
 	case <-deadline.C:
 		return pushResult(L, "ETIMEDOUT")
+	case <-r.shutdown:
+		return pushResult(L, "ENODEV")
 	}
 }
 
@@ -288,6 +290,3 @@ func (r *Runtime) luaRun(L *lua.LState) int {
 func (r *Runtime) luaPing(L *lua.LState) int {
 	return pushResult(L, "pong")
 }
-
-// compile-time guard: we use fmt only as a precaution; remove if unused.
-var _ = fmt.Sprintf

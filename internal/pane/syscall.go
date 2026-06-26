@@ -1,7 +1,6 @@
 package pane
 
 import (
-	"os"
 	"syscall"
 )
 
@@ -28,10 +27,3 @@ func killPg(pgid, sig int) error {
 func unixSignal(n int) syscall.Signal {
 	return syscall.Signal(n)
 }
-
-// osFindShell is a stub used only by tests that want to override defaultShell.
-var osFindShell = defaultShell
-
-// compile-time guard so os import is used even on systems where some
-// helpers above become unused.
-var _ = os.Getenv
