@@ -22,3 +22,20 @@ cmd/mm-route/mm-route
 cmd/mm-review/mm-review
 cmd/mm-registry/mm-registry
 cmd/fm-orchestrate/fm-orchestrate
+
+# Root-level compiled binaries (go build output)
+/mintmux
+/mm-ctl
+/mm-edit
+/mm-enforcer
+/mm-registry
+/mm-review
+/mm-route
+/fm-orchestrate
+
+# Quota cache temp files
+cmd/mm-route/.quota-cache-*.tmp
+
+# Tool caches
+.aider.tags.cache.v4/
+.tldr/
