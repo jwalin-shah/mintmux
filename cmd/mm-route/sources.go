@@ -1,0 +1,407 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"time"
+)
+
+// Paths bundles the on-disk inputs/outputs so tests can redirect them.
+type Paths struct {
+	Subscriptions string // ~/.config/mm/subscriptions.json
+	QuotaCache    string // ~/.cache/mm/quota-cache.json (written by `quota --json`)
+	RouteCache    string // ~/.cache/mm/route-cache.json
+	RateLimits    string // /tmp/mm/rate-limits.json
+}
+
+// DefaultPaths returns the production paths from DESIGN §3.
+func DefaultPaths() Paths {
+	home, _ := os.UserHomeDir()
+	return Paths{
+		Subscriptions: filepath.Join(home, ".config", "mm", "subscriptions.json"),
+		QuotaCache:    filepath.Join(home, ".cache", "mm", "quota-cache.json"),
+		RouteCache:    filepath.Join(home, ".cache", "mm", "route-cache.json"),
+		RateLimits:    "/tmp/mm/rate-limits.json",
+	}
+}
+
+// ---- Subscription registry (DESIGN §3 schema) ----
+
+// Registry mirrors ~/.config/mm/subscriptions.json.
+type Registry struct {
+	Providers map[string]Provider `json:"providers"`
+}
+
+// Provider is one entry under "providers". The "harness" field is polymorphic
+// in the real registry (a bare string OR an array), so it is decoded into a
+// json.RawMessage and normalised by Harnesses().
+type Provider struct {
+	Type      string                 `json:"type"`
+	KeyEnv    string                 `json:"key_env"`
+	Harness   json.RawMessage        `json:"harness"`
+	Models    map[string]ModelSpec   `json:"available_models"`
+	QuotaSrc  string                 `json:"quota_source"`
+	RateLimit map[string]json.Number `json:"rate_limit"`
+	Tiers     []string               `json:"tiers"`
+}
+
+// ModelSpec is one entry under "available_models".
+type ModelSpec struct {
+	CostInPerMtok    float64 `json:"cost_per_mtok_in"`
+	CostOutPerMtok   float64 `json:"cost_per_mtok_out"`
+	CostThinkPerMtok float64 `json:"cost_per_mtok_think"`
+	ContextWindow    int     `json:"context_window"`
+}
+
+// Harnesses normalises the polymorphic harness field to a slice.
+func (p Provider) Harnesses() []string {
+	if len(p.Harness) == 0 {
+		return nil
+	}
+	var one string
+	if err := json.Unmarshal(p.Harness, &one); err == nil {
+		return []string{one}
+	}
+	var many []string
+	if err := json.Unmarshal(p.Harness, &many); err == nil {
+		return many
+	}
+	return nil
+}
+
+// SupportsTier reports whether the provider lists the given role in "tiers".
+func (p Provider) SupportsTier(role string) bool {
+	for _, t := range p.Tiers {
+		if t == role {
+			return true
+		}
+	}
+	return false
+}
+
+// rateLimitWindow returns the provider's request budget normalised to (count,
+// window). It understands requests_per_minute / requests_per_hour /
+// requests_per_3_hours. Returns ok=false if no rate limit is declared.
+func (p Provider) rateLimitWindow() (count int, window time.Duration, ok bool) {
+	for k, v := range p.RateLimit {
+		n, err := v.Int64()
+		if err != nil {
+			continue
+		}
+		switch k {
+		case "requests_per_minute":
+			return int(n), time.Minute, true
+		case "requests_per_hour":
+			return int(n), time.Hour, true
+		case "requests_per_3_hours":
+			return int(n), 3 * time.Hour, true
+		}
+	}
+	return 0, 0, false
+}
+
+// LoadRegistry reads and parses the subscription registry. Absence is a clear,
+// actionable error (DESIGN: Phase 0 produces this; handle absence gracefully).
+func LoadRegistry(path string) (*Registry, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, fmt.Errorf("subscription registry not found at %s — run Phase 0 (mm-registry) to create it", path)
+		}
+		return nil, fmt.Errorf("reading subscription registry %s: %w", path, err)
+	}
+	var r Registry
+	if err := json.Unmarshal(b, &r); err != nil {
+		return nil, fmt.Errorf("parsing subscription registry %s: %w", path, err)
+	}
+	if len(r.Providers) == 0 {
+		return nil, fmt.Errorf("subscription registry %s has no providers", path)
+	}
+	return &r, nil
+}
+
+// ---- Quota state (quota-core live data) ----
+
+// QuotaState is the router's normalised view of provider quota: remaining
+// percent in [0,100], whether the snapshot is stale, and how old it is.
+type QuotaState struct {
+	// RemainingPct per quota-provider key (e.g. "pioneer", "codex", "claude-a").
+	RemainingPct map[string]float64
+	// Stale is true if the freshest snapshot is older than staleThreshold.
+	Stale bool
+	Age   time.Duration
+	// Found is false if no quota data could be read at all (degrade to
+	// "assume available" — DESIGN §3).
+	Found bool
+}
+
+var staleThreshold = time.Hour // Overridable in tests. DESIGN §3: >1h stale => warn.
+
+// quotaProviderAlias maps registry provider names to the provider keys that
+// appear in quota-core live data. Providers absent here (or absent from the
+// snapshot) degrade to "assume available" (DESIGN §3 step 3).
+var quotaProviderAlias = map[string]string{
+	"pioneer":          "pioneer",
+	"chatgpt_plus":     "codex",
+	"anthropic_direct": "claude-a",
+	"tokenrouter":      "tokenrouter",
+	"fireworks":        "fireworks",
+}
+
+// RemainingForProvider returns the remaining percent for a registry provider,
+// degrading to assumeAvailablePct when the provider is unknown to quota-core or
+// no quota data exists at all.
+func (q QuotaState) RemainingForProvider(provider string) float64 {
+	if !q.Found {
+		return assumeAvailablePct
+	}
+	alias, ok := quotaProviderAlias[provider]
+	if !ok {
+		return assumeAvailablePct
+	}
+	if pct, ok := q.RemainingPct[alias]; ok {
+		return pct
+	}
+	return assumeAvailablePct
+}
+
+const assumeAvailablePct = 100.0 // unknown provider => assume full quota.
+
+// quotaFreshness is how long the cache file is trusted before re-invoking the
+// live `quota --json` command. The cache-refresh LaunchAgent runs every 10 min.
+// Overridable in tests.
+var quotaFreshness = 10 * time.Minute
+
+// quotaCommand is the live source of truth: quota-core's `quota --json`. It is
+// stateless (prints fresh JSON to stdout), so we cache its output.
+// Overridable in tests (e.g. set to "false" to force cache-only path).
+var quotaCommand = "quota"
+
+// quotaFetch is the function that runs the live quota command. Tests replace
+// it to avoid shelling out.
+var quotaFetch = runQuotaLive
+
+// LoadQuota returns the router's quota view using a cache-file + live-fallback
+// strategy:
+//  1. If the cache file exists and is fresh (< quotaFreshness by its own
+//     timestamp), parse and use it.
+//  2. Otherwise invoke `quota --json` live, write the result to the cache
+//     atomically, and parse it.
+//  3. If the live command is unavailable, fall back to a stale cache if present,
+//     else Found=false so callers assume availability (DESIGN §3).
+func LoadQuota(cachePath string) QuotaState {
+	if b, err := os.ReadFile(cachePath); err == nil && len(b) > 0 {
+		if snap, ok := parseSnapshot(b); ok {
+			st := snap.toState()
+			if !st.Stale {
+				return st
+			}
+		}
+	}
+
+	b, err := quotaFetch()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "mm-route: live quota fetch failed (%v); ", err)
+		if cb, rerr := os.ReadFile(cachePath); rerr == nil && len(cb) > 0 {
+			if snap, ok := parseSnapshot(cb); ok {
+				fmt.Fprintln(os.Stderr, "using stale cache")
+				return snap.toState()
+			}
+		}
+		fmt.Fprintln(os.Stderr, "assuming all providers available")
+		return QuotaState{Found: false}
+	}
+
+	writeQuotaCache(cachePath, b) // best-effort; warms the fast path
+	snap, ok := parseSnapshot(b)
+	if !ok {
+		return QuotaState{Found: false}
+	}
+	return snap.toState()
+}
+
+// runQuotaLive invokes `quota --json` and returns its stdout.
+func runQuotaLive() ([]byte, error) {
+	out, err := exec.Command(quotaCommand, "--json").Output()
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// writeQuotaCache atomically writes the quota JSON to the cache path.
+func writeQuotaCache(path string, b []byte) {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".quota-cache-*.tmp")
+	if err != nil {
+		return
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.Write(b); err != nil {
+		tmp.Close()
+		os.Remove(tmpName)
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmpName)
+		return
+	}
+	_ = os.Rename(tmpName, path)
+}
+
+// quotaSnapshot is the `quota --json` output: a single object with a top-level
+// timestamp and a providers map (NOT a concatenated stream).
+type quotaSnapshot struct {
+	Timestamp string                     `json:"timestamp"`
+	Providers map[string]json.RawMessage `json:"providers"`
+}
+
+// parseSnapshot decodes the single-object quota JSON.
+func parseSnapshot(b []byte) (quotaSnapshot, bool) {
+	var s quotaSnapshot
+	if err := json.Unmarshal(b, &s); err != nil {
+		return quotaSnapshot{}, false
+	}
+	if len(s.Providers) == 0 {
+		return quotaSnapshot{}, false
+	}
+	return s, true
+}
+
+// toState normalises the heterogeneous per-provider shapes into REMAINING
+// percent. The real shapes (quota-core/internal/model ProviderStatus):
+//   - pioneer:            remaining_credits / credit_limit * 100
+//   - tokenrouter/openrouter: used_pct (USED) -> 100 - used_pct
+//   - codex:              primary_pct / secondary_pct are REMAINING; min wins
+//   - cursor:             total_pct (USED) -> 100 - total_pct
+//   - agy:                models.*.available_pct (REMAINING); worst wins
+//   - claude-a/b:         weekly_pct (USED) -> 100 - weekly_pct; UNKNOWN -> skip
+//   - rpm providers:      rpm_remaining / rpm_limit * 100
+//
+// Providers with no usable field are skipped (caller assumes available).
+func (s quotaSnapshot) toState() QuotaState {
+	st := QuotaState{RemainingPct: map[string]float64{}, Found: true}
+
+	if ts, err := time.Parse(time.RFC3339, s.Timestamp); err == nil {
+		st.Age = time.Since(ts)
+		if st.Age > staleThreshold {
+			st.Stale = true
+		}
+	}
+
+	for name, raw := range s.Providers {
+		if pct, ok := remainingFromProvider(raw); ok {
+			st.RemainingPct[name] = pct
+		}
+	}
+	return st
+}
+
+// remainingFromProvider extracts REMAINING-percent from one ProviderStatus,
+// trying each known shape in priority order.
+func remainingFromProvider(raw json.RawMessage) (float64, bool) {
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return 0, false
+	}
+
+	// UNKNOWN status with no quota fields -> skip (assume available).
+	// pioneer: remaining_credits / credit_limit.
+	if rem, ok := numField(m, "remaining_credits"); ok {
+		if lim, ok := numField(m, "credit_limit"); ok && lim > 0 {
+			return clampPct(rem / lim * 100), true
+		}
+	}
+	// rpm providers (inference_net/nvidia/fireworks): rpm_remaining / rpm_limit.
+	if rem, ok := numField(m, "rpm_remaining"); ok {
+		if lim, ok := numField(m, "rpm_limit"); ok && lim > 0 {
+			return clampPct(rem / lim * 100), true
+		}
+	}
+	// codex: primary_pct (5h) + secondary_pct (weekly) are REMAINING; most
+	// constrained window wins.
+	if rem, ok := minRemaining(m, "primary_pct", "secondary_pct"); ok {
+		return clampPct(rem), true
+	}
+	// tokenrouter/openrouter: used_pct is USED.
+	if v, ok := numField(m, "used_pct"); ok {
+		return clampPct(100 - v), true
+	}
+	// cursor: total_pct is USED.
+	if v, ok := numField(m, "total_pct"); ok {
+		return clampPct(100 - v), true
+	}
+	// claude-a/b: weekly_pct is USED.
+	if v, ok := numField(m, "weekly_pct"); ok {
+		return clampPct(100 - v), true
+	}
+	// agy: worst models.*.available_pct (REMAINING).
+	if models, ok := m["models"]; ok {
+		if pct, ok := worstAgyAvailable(models); ok {
+			return clampPct(pct), true
+		}
+	}
+	return 0, false
+}
+
+// minRemaining returns the smallest present value among the given REMAINING-pct
+// keys (most constrained window).
+func minRemaining(m map[string]json.RawMessage, keys ...string) (float64, bool) {
+	min := 0.0
+	found := false
+	for _, k := range keys {
+		if v, ok := numField(m, k); ok {
+			if !found || v < min {
+				min = v
+			}
+			found = true
+		}
+	}
+	return min, found
+}
+
+// worstAgyAvailable returns the minimum available_pct across AGY models.
+func worstAgyAvailable(raw json.RawMessage) (float64, bool) {
+	var models map[string]map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &models); err != nil {
+		return 0, false
+	}
+	min := 0.0
+	found := false
+	for _, mdl := range models {
+		if v, ok := numField(mdl, "available_pct"); ok {
+			if !found || v < min {
+				min = v
+			}
+			found = true
+		}
+	}
+	return min, found
+}
+
+func numField(m map[string]json.RawMessage, key string) (float64, bool) {
+	raw, ok := m[key]
+	if !ok {
+		return 0, false
+	}
+	var f float64
+	if err := json.Unmarshal(raw, &f); err != nil {
+		return 0, false
+	}
+	return f, true
+}
+
+func clampPct(v float64) float64 {
+	if v < 0 {
+		return 0
+	}
+	if v > 100 {
+		return 100
+	}
+	return v
+}

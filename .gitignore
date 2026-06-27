@@ -15,3 +15,10 @@ cmd/mm-send/mm-send
 .DS_Store
 .idea/
 .vscode/
+
+# New cross-harness tool binaries
+cmd/mm-edit/mm-edit
+cmd/mm-route/mm-route
+cmd/mm-review/mm-review
+cmd/mm-registry/mm-registry
+cmd/fm-orchestrate/fm-orchestrate
