@@ -251,7 +251,9 @@ func writeQuotaCache(path string, b []byte) {
 		os.Remove(tmpName)
 		return
 	}
-	_ = os.Rename(tmpName, path)
+	if err := os.Rename(tmpName, path); err != nil {
+		os.Remove(tmpName)
+	}
 }
 
 // quotaSnapshot is the `quota --json` output: a single object with a top-level
