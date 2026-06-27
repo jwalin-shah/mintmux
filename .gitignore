@@ -21,7 +21,7 @@ cmd/mm-edit/mm-edit
 cmd/mm-route/mm-route
 cmd/mm-review/mm-review
 cmd/mm-registry/mm-registry
-cmd/fm-orchestrate/fm-orchestrate
+cmd/fm-orchestrate/
 
 # Root-level compiled binaries (go build output)
 /mintmux
