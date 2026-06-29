@@ -35,8 +35,12 @@ type fakeServer struct {
 	captureRet []byte
 	captureErr error
 
+	// capture_screen stub fields.
+	captureScreenRet string
+	captureScreenErr error
+
 	// Counters so tests can assert the binding really invoked the right path.
-	sendCalls, resizeCalls, signalCalls, listCalls, newCalls, killCalls, captureCalls atomic.Uint64
+	sendCalls, resizeCalls, signalCalls, listCalls, newCalls, killCalls, captureCalls, captureScreenCalls atomic.Uint64
 }
 
 type fakeSend struct {
@@ -115,6 +119,13 @@ func (f *fakeServer) CapturePane(paneID uint64, maxBytes int) ([]byte, error) {
 	defer f.mu.Unlock()
 	f.captureCalls.Add(1)
 	return f.captureRet, f.captureErr
+}
+
+func (f *fakeServer) CaptureScreen(paneID uint64, cols, rows int) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.captureScreenCalls.Add(1)
+	return f.captureScreenRet, f.captureScreenErr
 }
 
 // TestNew_TableRegistered verifies that New installs the mm global table and

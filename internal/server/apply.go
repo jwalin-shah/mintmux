@@ -12,6 +12,7 @@ import (
 	"mintmux/internal/lua"
 	"mintmux/internal/pane"
 	"mintmux/internal/proto"
+	"mintmux/internal/screen"
 )
 
 // applyPane looks up paneID and enqueues msg on its in_chan. Returns
@@ -158,6 +159,16 @@ func (s *Server) CapturePane(paneID uint64, maxBytes int) ([]byte, error) {
 		data = data[len(data)-maxBytes:]
 	}
 	return data, nil
+}
+
+// CaptureScreen is the Lua-bound entry for mm.capture_screen.
+func (s *Server) CaptureScreen(paneID uint64, cols, rows int) (string, error) {
+	p, ok := s.paneByID(paneID)
+	if !ok {
+		return "", pane.ErrPaneNotFound
+	}
+	data := p.ScrollbackBytes()
+	return screen.Render(data, cols, rows), nil
 }
 
 // KillSession is the Lua-bound entry for mm.kill_session.

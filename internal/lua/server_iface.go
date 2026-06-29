@@ -32,4 +32,7 @@ type LuaServer interface {
 	// CapturePane returns the pane's recent scrollback bytes. maxBytes <= 0
 	// returns the entire scrollback; otherwise the last maxBytes bytes.
 	CapturePane(paneID uint64, maxBytes int) ([]byte, error)
+	// CaptureScreen renders raw scrollback bytes through the VT parser,
+	// returning the visible character grid as clean text (ANSI stripped).
+	CaptureScreen(paneID uint64, cols, rows int) (string, error)
 }

@@ -25,6 +25,7 @@ import (
 	"strings"
 
 	"mintmux/internal/proto"
+	"mintmux/internal/screen"
 )
 
 func main() {
@@ -69,7 +70,7 @@ func usage() {
 }
 
 // runOne is the shared dial/send/recv/print loop.
-func runOne(sock string, c *proto.Cmd, readEvents int) {
+func runOne(sock string, c *proto.Cmd, readEvents int, captureBuf *[]byte) {
 	conn, err := dialUnix(sock)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "dial:", err)
@@ -135,7 +136,7 @@ func runNewSession(args []string) {
 		fmt.Fprintln(os.Stderr, "usage: new-session <name> [--cmd \"shell\"] [--dir <cwd>]")
 		os.Exit(2)
 	}
-	runOne(*sock, &proto.Cmd{Kind: "new_session", Session: rest[0], Cmd: *cmd, Dir: *dir}, 1)
+	runOne(*sock, &proto.Cmd{Kind: "new_session", Session: rest[0], Cmd: *cmd, Dir: *dir}, 1, nil)
 }
 
 func runKillSession(args []string) {
@@ -149,7 +150,7 @@ func runKillSession(args []string) {
 		fmt.Fprintln(os.Stderr, "usage: kill-session <name>")
 		os.Exit(2)
 	}
-	runOne(*sock, &proto.Cmd{Kind: "kill_session", Session: rest[0]}, 1)
+	runOne(*sock, &proto.Cmd{Kind: "kill_session", Session: rest[0]}, 1, nil)
 }
 
 func runListPanes(args []string) {
@@ -160,22 +161,32 @@ func runListPanes(args []string) {
 		os.Exit(2)
 	}
 	// list-panes may return a meta payload + a trailing ctrl_ack.
-	runOne(*sock, &proto.Cmd{Kind: "list_panes", Session: *session}, 32)
+	runOne(*sock, &proto.Cmd{Kind: "list_panes", Session: *session}, 32, nil)
 }
 
 func runCapture(args []string) {
 	fs := flag.NewFlagSet("capture", flag.ContinueOnError)
 	sock := fs.String("sock", defaultSock(), "unix socket path")
 	maxBytes := fs.Uint64("bytes", 0, "max bytes (0 = all)")
+	screenFlag := fs.Bool("screen", false, "render through VT parser to recover visible text")
+	cols := fs.Int("cols", 80, "terminal columns for screen render (with --screen)")
+	rows := fs.Int("rows", 24, "terminal rows for screen render (with --screen)")
 	if err := fs.Parse(args); err != nil {
 		os.Exit(2)
 	}
 	rest := fs.Args()
 	if len(rest) != 1 {
-		fmt.Fprintln(os.Stderr, "usage: capture <pane-id> [--bytes N]")
+		fmt.Fprintln(os.Stderr, "usage: capture <pane-id> [--bytes N] [--screen] [--cols N] [--rows N]")
 		os.Exit(2)
 	}
-	runOne(*sock, &proto.Cmd{Kind: "capture_pane", Pane: parsePane(rest[0]), Bytes: *maxBytes}, 2)
+	if *screenFlag {
+		var captured []byte
+		runOne(*sock, &proto.Cmd{Kind: "capture_pane", Pane: parsePane(rest[0]), Bytes: *maxBytes}, 2, &captured)
+		text := screen.Render(captured, *cols, *rows)
+		fmt.Print(text)
+	} else {
+		runOne(*sock, &proto.Cmd{Kind: "capture_pane", Pane: parsePane(rest[0]), Bytes: *maxBytes}, 2, nil)
+	}
 }
 
 func runResize(args []string) {
@@ -191,7 +202,7 @@ func runResize(args []string) {
 		fmt.Fprintln(os.Stderr, "usage: resize <pane-id> --cols N --rows N")
 		os.Exit(2)
 	}
-	runOne(*sock, &proto.Cmd{Kind: "resize", Pane: parsePane(rest[0]), Cols: uint16(*cols), Rows: uint16(*rows)}, 1)
+	runOne(*sock, &proto.Cmd{Kind: "resize", Pane: parsePane(rest[0]), Cols: uint16(*cols), Rows: uint16(*rows)}, 1, nil)
 }
 
 func runSignal(args []string) {
@@ -206,7 +217,7 @@ func runSignal(args []string) {
 		fmt.Fprintln(os.Stderr, "usage: signal <pane-id> --sig N")
 		os.Exit(2)
 	}
-	runOne(*sock, &proto.Cmd{Kind: "signal", Pane: parsePane(rest[0]), Sig: *sig}, 1)
+	runOne(*sock, &proto.Cmd{Kind: "signal", Pane: parsePane(rest[0]), Sig: *sig}, 1, nil)
 }
 
 func runKillPane(args []string) {
@@ -220,7 +231,7 @@ func runKillPane(args []string) {
 		fmt.Fprintln(os.Stderr, "usage: kill-pane <pane-id>")
 		os.Exit(2)
 	}
-	runOne(*sock, &proto.Cmd{Kind: "kill_pane", Pane: parsePane(rest[0])}, 1)
+	runOne(*sock, &proto.Cmd{Kind: "kill_pane", Pane: parsePane(rest[0])}, 1, nil)
 }
 
 func runSend(args []string) {
@@ -239,7 +250,7 @@ func runSend(args []string) {
 	if !*noNewline {
 		text += "\n"
 	}
-	runOne(*sock, &proto.Cmd{Kind: "send", Pane: parsePane(rest[0]), Data: []byte(text)}, 1)
+	runOne(*sock, &proto.Cmd{Kind: "send", Pane: parsePane(rest[0]), Data: []byte(text)}, 1, nil)
 }
 
 func runPing(args []string) {
@@ -248,7 +259,7 @@ func runPing(args []string) {
 	if err := fs.Parse(args); err != nil {
 		os.Exit(2)
 	}
-	runOne(*sock, &proto.Cmd{Kind: "ping"}, 1)
+	runOne(*sock, &proto.Cmd{Kind: "ping"}, 1, nil)
 }
 
 func defaultSock() string {

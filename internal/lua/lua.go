@@ -142,6 +142,7 @@ func (r *Runtime) registerMM() {
 	r.L.SetField(mm, "new_session", r.L.NewFunction(r.luaNewSession))
 	r.L.SetField(mm, "kill_session", r.L.NewFunction(r.luaKillSession))
 	r.L.SetField(mm, "capture_pane", r.L.NewFunction(r.luaCapturePane))
+	r.L.SetField(mm, "capture_screen", r.L.NewFunction(r.luaCaptureScreen))
 	r.L.SetField(mm, "wait_for", r.L.NewFunction(r.luaWaitFor))
 	r.L.SetField(mm, "run", r.L.NewFunction(r.luaRun))
 	r.L.SetField(mm, "on_event", r.L.NewFunction(r.onEvent))

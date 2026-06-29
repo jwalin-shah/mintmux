@@ -172,6 +172,29 @@ func (r *Runtime) luaCapturePane(L *lua.LState) int {
 	return 1
 }
 
+// luaCaptureScreen: mm.capture_screen(pane_id, cols, rows) -> rendered_text | "ENOENT"
+//
+// Returns the pane's recent scrollback rendered through the VT parser as clean
+// screen text (all ANSI/VT sequences stripped). cols/rows define the terminal
+// viewport for rendering; defaults to 80x24 if 0.
+func (r *Runtime) luaCaptureScreen(L *lua.LState) int {
+	paneID := uint64(L.CheckInt64(1))
+	cols := L.CheckInt(2)
+	rows := L.CheckInt(3)
+	if cols <= 0 {
+		cols = 80
+	}
+	if rows <= 0 {
+		rows = 24
+	}
+	text, err := r.svr.CaptureScreen(paneID, cols, rows)
+	if err != nil {
+		return pushResult(L, mapErr(err))
+	}
+	L.Push(lua.LString(text))
+	return 1
+}
+
 // luaWaitFor: mm.wait_for(pane_id, pattern, timeout_ms) -> matched_text | "ETIMEDOUT" | "EINVAL"
 //
 // Blocks until pane output matches the Go regex pattern or the deadline fires.
