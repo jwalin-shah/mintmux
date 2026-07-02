@@ -39,3 +39,7 @@ cmd/mm-route/.quota-cache-*.tmp
 # Tool caches
 .aider.tags.cache.v4/
 .tldr/
+# CocoIndex Code (ccc)
+/.cocoindex_code/
+.tldr/
+.tldrignore
