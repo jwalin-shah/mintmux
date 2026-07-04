@@ -43,3 +43,7 @@ cmd/mm-route/.quota-cache-*.tmp
 /.cocoindex_code/
 .tldr/
 .tldrignore
+
+.cocoindex_code/
+.tldr/
+.tldrignore
