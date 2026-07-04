@@ -18,6 +18,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"time"
 
 	"mintmux/internal/metrics"
 	"mintmux/internal/pane"
@@ -117,6 +118,30 @@ func (s *Server) Serve(ctx context.Context) error {
 			s.handleConn(conn)
 		}()
 	}
+}
+
+// StartHealthCheck periodically verifies that the Unix socket file still
+// exists on disk. On macOS, periodic /tmp cleanup can delete socket files
+// even while the listener holds the inode, breaking new client connections.
+// If the socket file is missing, we exit so launchd's KeepAlive restarts us.
+// This is a belt-and-suspenders measure now that the default socket lives
+// under ~/.cache/mintmux, which macOS does not touch.
+func (s *Server) StartHealthCheck(ctx context.Context) {
+	go func() {
+		ticker := time.NewTicker(30 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if _, err := os.Stat(s.Sock); os.IsNotExist(err) {
+					fmt.Fprintf(os.Stderr, "mintmux: socket %q disappeared; exiting so launchd restarts us\n", s.Sock)
+					os.Exit(1)
+				}
+			}
+		}
+	}()
 }
 
 // Close terminates the server. Safe to call multiple times — sync.Once

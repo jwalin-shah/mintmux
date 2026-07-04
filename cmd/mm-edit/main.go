@@ -43,11 +43,22 @@ import (
 
 const (
 	binaryScanBytes = 8 * 1024
-	lockDir         = "/tmp/mintmux-locks"
 	lockTimeout     = 5 * time.Second
 	lockPoll        = 50 * time.Millisecond
 	anchorHexLen    = 12 // per-line SHA-256 truncated to 12 hex chars (48 bits)
 )
+
+// lockDir returns the per-user advisory lock directory. Uses ~/.cache so
+// macOS periodic /tmp cleanup never wipes active locks.
+func lockDir() string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "/tmp/mintmux-locks"
+	}
+	d := filepath.Join(home, ".cache", "mintmux", "locks")
+	_ = os.MkdirAll(d, 0700)
+	return d
+}
 
 // Result is the JSON contract emitted on stdout. On success Status=="applied"
 // and LinesChanged/Hash are populated; on error Status is the guard/strategy
@@ -278,11 +289,12 @@ func conflictGuard(path string) error {
 }
 
 // acquireLock takes a per-file advisory lock via an atomic O_CREATE|O_EXCL
-// lockfile in /tmp/mintmux-locks/ whose contents are this process's pid. It
+// lockfile in ~/.cache/mintmux/locks/ whose contents are this process's pid. It
 // blocks up to lockTimeout, then returns a "locked" error. The returned func
 // releases the lock and must be deferred by the caller.
 func acquireLock(target string) (func(), error) {
-	if err := os.MkdirAll(lockDir, 0o755); err != nil {
+	dir := lockDir()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, errf("error", "create lock dir: %v", err)
 	}
 	abs, err := filepath.Abs(target)
@@ -290,7 +302,7 @@ func acquireLock(target string) (func(), error) {
 		abs = target
 	}
 	name := lockName(abs)
-	lockPath := filepath.Join(lockDir, name)
+	lockPath := filepath.Join(dir, name)
 
 	deadline := time.Now().Add(lockTimeout)
 	for {

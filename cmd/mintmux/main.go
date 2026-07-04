@@ -58,6 +58,10 @@ func main() {
 		logger.Fatalf("listen: %v", err)
 	}
 
+	// Belt-and-suspenders: periodically verify the socket file exists.
+	// If macOS /tmp cleanup deletes it, we exit and launchd restarts us.
+	srv.StartHealthCheck(ctx)
+
 	if err := srv.Serve(ctx); err != nil && err != context.Canceled {
 		logger.Printf("serve: %v", err)
 	}

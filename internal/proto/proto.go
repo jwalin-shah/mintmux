@@ -14,6 +14,7 @@ package proto
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 )
 
@@ -21,12 +22,20 @@ import (
 const Version = 1
 
 // DefaultSock returns the default Unix socket path shared by the mintmux
-// server and all clients. Uses /tmp/mintmux-<uid>.sock — stable across
-// reboots for a given user. TMPDIR is intentionally ignored: on macOS it
-// is a per-boot random temp dir, which breaks reconnects after restart.
-// Override via the -sock flag. All binaries must agree on this path.
+// server and all clients. Uses ~/.cache/mintmux/mintmux-<uid>.sock -- a
+// user-owned directory that macOS /tmp periodic cleanup will not touch.
+// TMPDIR is intentionally ignored: on macOS it is a per-boot random temp
+// dir, which breaks reconnects after restart. Override via the -sock flag.
+// All binaries must agree on this path.
 func DefaultSock() string {
-	return fmt.Sprintf("/tmp/mintmux-%d.sock", os.Getuid())
+	home, err := os.UserHomeDir()
+	if err != nil {
+		// Extremely unlikely; fall back to /tmp so we don't panic.
+		return fmt.Sprintf("/tmp/mintmux-%d.sock", os.Getuid())
+	}
+	dir := filepath.Join(home, ".cache", "mintmux")
+	_ = os.MkdirAll(dir, 0700)
+	return filepath.Join(dir, fmt.Sprintf("mintmux-%d.sock", os.Getuid()))
 }
 
 // Envelope is the outer wrapper. Every frame on the wire is one of these.
