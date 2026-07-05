@@ -128,15 +128,16 @@ func runNewSession(args []string) {
 	sock := fs.String("sock", defaultSock(), "unix socket path")
 	cmd := fs.String("cmd", "", "shell command to run in the initial pane")
 	dir := fs.String("dir", "", "working directory for the spawned pane")
+	restart := fs.Bool("restart", false, "auto-restart pane when process exits")
 	if err := fs.Parse(args); err != nil {
 		os.Exit(2)
 	}
 	rest := fs.Args()
 	if len(rest) != 1 {
-		fmt.Fprintln(os.Stderr, "usage: new-session <name> [--cmd \"shell\"] [--dir <cwd>]")
+		fmt.Fprintln(os.Stderr, "usage: new-session <name> [--cmd \"shell\"] [--dir <cwd>] [--restart]")
 		os.Exit(2)
 	}
-	runOne(*sock, &proto.Cmd{Kind: "new_session", Session: rest[0], Cmd: *cmd, Dir: *dir}, 1, nil)
+	runOne(*sock, &proto.Cmd{Kind: "new_session", Session: rest[0], Cmd: *cmd, Dir: *dir, Restart: *restart}, 1, nil)
 }
 
 func runKillSession(args []string) {

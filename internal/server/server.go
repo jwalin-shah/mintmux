@@ -265,12 +265,48 @@ func (s *Server) registerPane(p *pane.Pane) {
 // from a completed pane; explicit kill_pane/kill_session removes it.
 // A goroutine drives Close() to avoid deadlock (this callback runs on the
 // pane's own reader goroutine which Close() would otherwise wait for).
+//
+// If the pane was created with Restart==true, instead of removing it we
+// re-spawn a new pane with the same Config (but a new ID) and replace the
+// old pane in the session window. This keeps the session alive for
+// long-running orchestrators that expect a persistent PTY.
 func (s *Server) handlePaneExit(p *pane.Pane) {
 	s.stopForwardersForPane(p.ID)
+
+	cfg := p.RestartCfg()
+	if cfg.Restart {
+		s.respawnPane(p, cfg)
+		return
+	}
+
 	if sess, w, idx, found := s.findPaneLocation(p.ID); found {
 		sess.removePaneAt(w, idx)
 	}
 	go p.Close()
+}
+
+// respawnPane creates a replacement pane with the same Config as the
+// exited pane and swaps it into the session window. The old pane is
+// closed asynchronously.
+func (s *Server) respawnPane(old *pane.Pane, cfg pane.Config) {
+	cfg.ID = s.nextPane.Add(1)
+	newPane, err := pane.Spawn(cfg)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "mintmux: restart pane %d (session %q) failed: %v\n", old.ID, cfg.Session, err)
+		// Fall back to normal cleanup — remove from window and close.
+		if sess, w, idx, found := s.findPaneLocation(old.ID); found {
+			sess.removePaneAt(w, idx)
+		}
+		go old.Close()
+		return
+	}
+
+	// Replace old pane with new pane in the session window.
+	if sess, w, idx, found := s.findPaneLocation(old.ID); found {
+		sess.replacePaneAt(w, idx, newPane)
+	}
+	s.registerPane(newPane)
+	go old.Close()
 }
 
 func (s *Server) unregisterPane(id uint64) {

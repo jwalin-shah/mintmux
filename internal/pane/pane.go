@@ -106,6 +106,10 @@ type Pane struct {
 	// on the PTY). It is NOT called when Close() drives the teardown. The
 	// callback runs on the reader goroutine; it must not acquire pane locks.
 	OnExit func(*Pane)
+
+	// restartCfg stores the original Config for auto-restart panes.
+	// Read-only after Spawn; no lock needed.
+	restartCfg Config
 }
 
 // Config controls pane construction.
@@ -117,6 +121,7 @@ type Config struct {
 	Env      []string
 	Cols     uint16
 	Rows     uint16
+	Restart  bool // auto-respawn when the process exits
 	Counters *metrics.Counters
 }
 
@@ -160,6 +165,7 @@ func Spawn(cfg Config) (*Pane, error) {
 		subs:       map[uint64]*Sub{},
 		Scrollback: NewRing(RingBytes),
 		counters:   cfg.Counters,
+		restartCfg: cfg,
 	}
 	cfg.Counters.PanesCreated.Add(1)
 	p.children.Add(2)
@@ -272,6 +278,11 @@ func (p *Pane) Close() {
 
 // ExitCode returns the last observed exit status (-1 if still running).
 func (p *Pane) ExitCode() int { return int(p.exitCode.Load()) }
+
+// RestartCfg returns a copy of the Config used to spawn this pane.
+// For auto-restart panes, the caller uses this to re-spawn with the same
+// parameters (but a new ID).
+func (p *Pane) RestartCfg() Config { return p.restartCfg }
 
 // exitCodeSet returns true if Close's reap fallback should run. We use the
 // negative sentinel -1 == "not yet set" because exit codes are non-negative

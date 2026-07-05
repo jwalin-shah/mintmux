@@ -86,6 +86,7 @@ type Cmd struct {
 	Horizontal   bool     `json:"horizontal,omitempty"` // split_pane
 	SplitPercent int      `json:"pct,omitempty"`        // split_pane
 	Bytes        uint64   `json:"bytes,omitempty"`      // capture_pane: max bytes hint (0 = all)
+	Restart      bool     `json:"restart,omitempty"`    // new_session: auto-restart pane on exit
 }
 
 // ResultCode is the structured error code returned on ctrl_ack and meta errors.
