@@ -189,6 +189,7 @@ func dispatch(c *Client, cmd *proto.Cmd) {
 			Env:      cmd.Env,
 			Cols:     cols,
 			Rows:     rows,
+			Restart:  cmd.Restart,
 			Counters: s.Counters,
 		})
 		if err != nil {
