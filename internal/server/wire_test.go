@@ -402,7 +402,87 @@ func TestWire_RestartKeepsSessionAlive(t *testing.T) {
 	_ = frB.WriteCmd(&proto.Cmd{V: 1, Kind: "kill_session", Session: "rst"})
 }
 
-// Ensure json round-trip works for Cmd/Event — proto package sanity check.
+// TestWire_KillPaneSuppressesRestart verifies that kill_pane on a
+// Restart=true pane does NOT trigger auto-restart. Without this fix
+// (the MarkExplicitKill / IsExplicitKill guard in handlePaneExit),
+// the reader goroutine OnExit callback races with Close() and
+// spawns an orphaned replacement pane.
+func TestWire_KillPaneSuppressesRestart(t *testing.T) {
+	srv := startServer(t)
+	fr := dial(t, srv)
+	handshake(t, fr)
+
+	// Create a Restart session with a long-running command.
+	if err := fr.WriteCmd(&proto.Cmd{
+		V: 1, Kind: "new_session", Session: "kp",
+		Cmd: `sleep 10`, Restart: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ack, err := fr.ReadEvent()
+	if err != nil || ack.Result != proto.ResultOK {
+		t.Fatalf("new_session: %v %s", err, ack.Result)
+	}
+	paneID := ack.Pane
+
+	// Kill the Restart pane. Must succeed without racing.
+	if err := fr.WriteCmd(&proto.Cmd{V: 1, Kind: "kill_pane", Pane: paneID}); err != nil {
+		t.Fatal(err)
+	}
+	ack, err = fr.ReadEvent()
+	if err != nil || ack.Result != proto.ResultOK {
+		t.Fatalf("kill_pane ack: %v %s", err, ack.Result)
+	}
+
+	// Second kill on the same pane ID must return ENOENT (pane was
+	// unregistered — no replacement spawned with the same ID).
+	if err := fr.WriteCmd(&proto.Cmd{V: 1, Kind: "kill_pane", Pane: paneID}); err != nil {
+		t.Fatal(err)
+	}
+	ack, err = fr.ReadEvent()
+	if err != nil || ack.Result != proto.ResultENOENT {
+		t.Errorf("second kill_pane: expected ENOENT, got %s", ack.Result)
+	}
+
+	// list_panes on a fresh connection: session should have no panes.
+	frB := dial(t, srv)
+	handshake(t, frB)
+	if err := frB.WriteCmd(&proto.Cmd{V: 1, Kind: "list_panes", Session: "kp"}); err != nil {
+		t.Fatal(err)
+	}
+	foundEmpty := false
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		ev, err := frB.ReadEvent()
+		if err != nil {
+			break
+		}
+		if ev.Kind == "meta" {
+			meta, ok := ev.Meta.(map[string]any)
+			if ok {
+				// An empty pane list serialises as JSON null (nil
+				// slice). Accept nil or empty array.
+				if panes, ok := meta["panes"].([]interface{}); ok {
+					if len(panes) == 0 {
+						foundEmpty = true
+					}
+				} else if meta["panes"] == nil {
+					foundEmpty = true
+				}
+			}
+		}
+		if ev.Kind == "ctrl_ack" {
+			break
+		}
+	}
+	if !foundEmpty {
+		t.Error("list_panes did not return empty pane list after kill_pane")
+	}
+
+	// Clean up.
+	_ = frB.WriteCmd(&proto.Cmd{V: 1, Kind: "kill_session", Session: "kp"})
+}
+
 func TestWire_ProtoRoundTrip(t *testing.T) {
 	cmd := &proto.Cmd{V: 1, Kind: "send", Pane: 3, Data: []byte("hello\n")}
 	b, err := json.Marshal(cmd)

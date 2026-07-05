@@ -107,6 +107,11 @@ type Pane struct {
 	// callback runs on the reader goroutine; it must not acquire pane locks.
 	OnExit func(*Pane)
 
+	// explicitKill is set by kill_pane/kill_session before Close() to
+	// prevent handlePaneExit from auto-restarting a Restart pane that
+	// was explicitly killed. Safe for concurrent use.
+	explicitKill atomic.Bool
+
 	// restartCfg stores the original Config for auto-restart panes.
 	// Read-only after Spawn; no lock needed.
 	restartCfg Config
@@ -283,6 +288,16 @@ func (p *Pane) ExitCode() int { return int(p.exitCode.Load()) }
 // For auto-restart panes, the caller uses this to re-spawn with the same
 // parameters (but a new ID).
 func (p *Pane) RestartCfg() Config { return p.restartCfg }
+
+// MarkExplicitKill prevents auto-restart. Call this before Close() in
+// kill_pane and kill_session to suppress the respawn that handlePaneExit
+// would otherwise trigger for Restart panes. Safe for concurrent use.
+func (p *Pane) MarkExplicitKill() { p.explicitKill.Store(true) }
+
+// IsExplicitKill reports whether MarkExplicitKill was called before this
+// pane exited. handlePaneExit uses this to skip respawn for explicitly
+// killed Restart panes.
+func (p *Pane) IsExplicitKill() bool { return p.explicitKill.Load() }
 
 // exitCodeSet returns true if Close's reap fallback should run. We use the
 // negative sentinel -1 == "not yet set" because exit codes are non-negative

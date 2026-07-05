@@ -279,7 +279,11 @@ func (s *Server) registerPane(p *pane.Pane) {
 // test times out waiting.
 func (s *Server) handlePaneExit(p *pane.Pane) {
 	cfg := p.RestartCfg()
-	if cfg.Restart {
+	// p.IsExplicitKill() guards against kill_pane/kill_session racing the
+	// reader goroutine: if the pane was explicitly killed, do not restart
+	// even when Restart==true.  The kill handler calls MarkExplicitKill()
+	// before Close(), so the reader goroutine sees it when OnExit fires.
+	if cfg.Restart && !p.IsExplicitKill() {
 		s.respawnPane(p, cfg)
 		return
 	}
