@@ -308,7 +308,10 @@ func (s *Server) respawnPane(old *pane.Pane, cfg pane.Config) {
 	newPane, err := pane.Spawn(cfg)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "mintmux: restart pane %d (session %q) failed: %v\n", old.ID, cfg.Session, err)
-		// Fall back to normal cleanup — remove from window and close.
+		// Fall back to normal cleanup — stop forwarders, remove from
+		// window, and close. Matches the non-restart branch of
+		// handlePaneExit.
+		s.stopForwardersForPane(old.ID)
 		if sess, w, idx, found := s.findPaneLocation(old.ID); found {
 			sess.removePaneAt(w, idx)
 		}
