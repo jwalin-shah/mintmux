@@ -178,6 +178,13 @@ func (s *Server) KillSession(name string) error {
 		return pane.ErrPaneNotFound
 	}
 	toClose := sess.Panes()
+	// MarkExplicitKill prevents handlePaneExit from auto-restarting
+	// Restart panes that were explicitly killed via Lua. Must be called
+	// before Close() so the reader goroutine sees it. Mirrors the wire
+	// dispatcher's kill_session handler.
+	for _, p := range toClose {
+		p.MarkExplicitKill()
+	}
 	for _, p := range toClose {
 		s.stopForwardersForPane(p.ID)
 		p.Close()

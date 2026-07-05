@@ -542,6 +542,70 @@ func TestWire_KillSessionSuppressesRestart(t *testing.T) {
 	}
 }
 
+// TestWire_KillSessionViaInternalSuppressesRestart is the Lua-bridge-path
+// counterpart to TestWire_KillSessionSuppressesRestart. The previous test
+// exercises the wire dispatcher's kill_session handler; this one calls
+// server.KillSession() directly — the same entry point used by the Lua
+// bridge (mm.kill_session). Without the MarkExplicitKill guard in
+// apply.go's KillSession, the pane's OnExit handler fires during Close()
+// and respawnPane creates an orphaned replacement pane.
+func TestWire_KillSessionViaInternalSuppressesRestart(t *testing.T) {
+	srv := startServer(t)
+	fr := dial(t, srv)
+	handshake(t, fr)
+
+	// Create a Restart session via wire protocol so the pane has
+	// Restart=true AND OnExit=handlePaneExit set (the Lua NewSession path
+	// does not set OnExit, so it can't trigger the orphaned-restart bug on
+	// its own — only wire-created panes hitting the Lua KillSession path
+	// exercise this).
+	if err := fr.WriteCmd(&proto.Cmd{
+		V: 1, Kind: "new_session", Session: "lks",
+		Cmd: `sleep 10`, Restart: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ack, err := fr.ReadEvent()
+	if err != nil || ack.Result != proto.ResultOK {
+		t.Fatalf("new_session: %v %s", err, ack.Result)
+	}
+
+	// Kill via the internal path — same entry point Lua's mm.kill_session
+	// calls. This is the code path that was missing MarkExplicitKill.
+	if err := srv.KillSession("lks"); err != nil {
+		t.Fatalf("KillSession(internal): %v", err)
+	}
+
+	// Wait for any orphaned restart to fire. If MarkExplicitKill is
+	// missing, respawnPane creates a replacement ~instantly on the reader
+	// goroutine, re-registering the session.
+	time.Sleep(500 * time.Millisecond)
+
+	// Verify the session is truly gone — if an orphaned restart had fired,
+	// list_panes would succeed because the replacement pane re-registered
+	// with the same session name.
+	frB := dial(t, srv)
+	handshake(t, frB)
+	if err := frB.WriteCmd(&proto.Cmd{V: 1, Kind: "list_panes", Session: "lks"}); err != nil {
+		t.Fatal(err)
+	}
+	gotENOENT := false
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		ev, err := frB.ReadEvent()
+		if err != nil {
+			break
+		}
+		if ev.Kind == "ctrl_ack" && ev.Result == proto.ResultENOENT {
+			gotENOENT = true
+			break
+		}
+	}
+	if !gotENOENT {
+		t.Error("list_panes on internally-killed Restart session did not return ENOENT — orphaned restart may have resurrected the session (missing MarkExplicitKill in apply.go KillSession)")
+	}
+}
+
 func TestWire_ProtoRoundTrip(t *testing.T) {
 	cmd := &proto.Cmd{V: 1, Kind: "send", Pane: 3, Data: []byte("hello\n")}
 	b, err := json.Marshal(cmd)
