@@ -270,15 +270,21 @@ func (s *Server) registerPane(p *pane.Pane) {
 // re-spawn a new pane with the same Config (but a new ID) and replace the
 // old pane in the session window. This keeps the session alive for
 // long-running orchestrators that expect a persistent PTY.
+//
+// Important: for Restart panes we do NOT call stopForwardersForPane before
+// respawning. The forwarder goroutine naturally exits when it delivers the
+// "exit" event (forwardEvents returns on ev.Kind=="exit"). Closing the
+// done channel early races with event delivery and can prevent the client
+// from ever seeing the exit event — without that transition signal the
+// test times out waiting.
 func (s *Server) handlePaneExit(p *pane.Pane) {
-	s.stopForwardersForPane(p.ID)
-
 	cfg := p.RestartCfg()
 	if cfg.Restart {
 		s.respawnPane(p, cfg)
 		return
 	}
 
+	s.stopForwardersForPane(p.ID)
 	if sess, w, idx, found := s.findPaneLocation(p.ID); found {
 		sess.removePaneAt(w, idx)
 	}
