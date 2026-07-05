@@ -483,6 +483,65 @@ func TestWire_KillPaneSuppressesRestart(t *testing.T) {
 	_ = frB.WriteCmd(&proto.Cmd{V: 1, Kind: "kill_session", Session: "kp"})
 }
 
+// TestWire_KillSessionSuppressesRestart verifies that kill_session on a
+// Restart=true session does NOT spawn orphaned replacement panes. Without
+// the MarkExplicitKill guard in kill_session, each pane's OnExit callback
+// fires asynchronously after Close() and respawnPane registers a new orphaned
+// pane that is in s.panes but attached to a now-deleted session.
+func TestWire_KillSessionSuppressesRestart(t *testing.T) {
+	srv := startServer(t)
+	fr := dial(t, srv)
+	handshake(t, fr)
+
+	// Create a Restart session.
+	if err := fr.WriteCmd(&proto.Cmd{
+		V: 1, Kind: "new_session", Session: "ks",
+		Cmd: `sleep 10`, Restart: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ack, err := fr.ReadEvent()
+	if err != nil || ack.Result != proto.ResultOK {
+		t.Fatalf("new_session: %v %s", err, ack.Result)
+	}
+
+	// Kill the entire session.
+	if err := fr.WriteCmd(&proto.Cmd{V: 1, Kind: "kill_session", Session: "ks"}); err != nil {
+		t.Fatal(err)
+	}
+	ack, err = fr.ReadEvent()
+	if err != nil || ack.Result != proto.ResultOK {
+		t.Fatalf("kill_session ack: %v %s", err, ack.Result)
+	}
+
+	// Wait long enough for any orphaned restart to fire (if the guard is
+	// broken, respawnPane would create a replacement ~instantly).
+	time.Sleep(500 * time.Millisecond)
+
+	// Verify the session is gone — list_panes must return ENOENT. If an
+	// orphaned restart had fired, the session would be re-registered.
+	frB := dial(t, srv)
+	handshake(t, frB)
+	if err := frB.WriteCmd(&proto.Cmd{V: 1, Kind: "list_panes", Session: "ks"}); err != nil {
+		t.Fatal(err)
+	}
+	gotENOENT := false
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		ev, err := frB.ReadEvent()
+		if err != nil {
+			break
+		}
+		if ev.Kind == "ctrl_ack" && ev.Result == proto.ResultENOENT {
+			gotENOENT = true
+			break
+		}
+	}
+	if !gotENOENT {
+		t.Error("list_panes on killed Restart session did not return ENOENT — orphaned restart may have resurrected the session")
+	}
+}
+
 func TestWire_ProtoRoundTrip(t *testing.T) {
 	cmd := &proto.Cmd{V: 1, Kind: "send", Pane: 3, Data: []byte("hello\n")}
 	b, err := json.Marshal(cmd)
