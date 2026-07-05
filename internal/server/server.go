@@ -306,7 +306,44 @@ func (s *Server) respawnPane(old *pane.Pane, cfg pane.Config) {
 		sess.replacePaneAt(w, idx, newPane)
 	}
 	s.registerPane(newPane)
+
+	// Re-subscribe clients that were watching the old pane to the new
+	// pane so they seamlessly continue receiving output. Without this,
+	// each client's forwarder goroutine exits on the "exit" event from
+	// the old pane and never sees the replacement.
+	s.resubscribePaneClients(old.ID, newPane)
+
 	go old.Close()
+}
+
+// resubscribePaneClients subscribes every client that was watching oldPaneID
+// to newPane, then cleans up the old subscription. Used by respawnPane to make
+// restart transparent to connected clients — without this, clients would
+// receive an exit event from the old pane and never see output from the
+// replacement.
+func (s *Server) resubscribePaneClients(oldPaneID uint64, newPane *pane.Pane) {
+	s.mu.RLock()
+	clients := make([]*Client, 0, len(s.clients))
+	for _, c := range s.clients {
+		clients = append(clients, c)
+	}
+	s.mu.RUnlock()
+
+	for _, c := range clients {
+		c.subsMu.Lock()
+		_, ok := c.subs[oldPaneID]
+		c.subsMu.Unlock()
+		if !ok {
+			continue
+		}
+		// Clean up the old subscription: stopForwardersForPane already
+		// closed the per-forwarder done channel; unsubscribePane drains
+		// any remaining buffered events and removes the sub from the
+		// old pane's subscriber list.
+		c.unsubscribePane(oldPaneID)
+		// Start a fresh forwarder for the replacement pane.
+		c.subscribePane(newPane)
+	}
 }
 
 func (s *Server) unregisterPane(id uint64) {

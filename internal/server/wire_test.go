@@ -299,6 +299,109 @@ func TestWire_SendAndReceive(t *testing.T) {
 	}
 }
 
+// TestWire_RestartKeepsSessionAlive verifies that a pane created with
+// Restart=true is automatically respawned when its process exits, and that
+// connected clients are re-subscribed to the replacement pane. Without this,
+// the session would become an empty husk and clients would lose their
+// connection — the exact bug reported for orchestrators like gnhf.
+func TestWire_RestartKeepsSessionAlive(t *testing.T) {
+	srv := startServer(t)
+
+	fr := dial(t, srv)
+	handshake(t, fr)
+
+	// Use a short sleep so the subscribe happens before the pane exits.
+	if err := fr.WriteCmd(&proto.Cmd{
+		V: 1, Kind: "new_session", Session: "rst",
+		Cmd: `sh -c "sleep 0.3 && echo RESTART_DONE"`, Restart: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ack, err := fr.ReadEvent()
+	if err != nil || ack.Result != proto.ResultOK {
+		t.Fatalf("new_session: %v %s", err, ack.Result)
+	}
+	initPane := ack.Pane
+
+	// Subscribe immediately so we're subscribed before the pane exits.
+	if err := fr.WriteCmd(&proto.Cmd{V: 1, Kind: "subscribe", Pane: initPane}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fr.ReadEvent(); err != nil {
+		t.Fatalf("subscribe ack: %v", err)
+	}
+
+	// Drain events: we expect out from the initial pane, then exit.
+	// After exit, the auto-resubscribe should connect us to the replacement
+	// pane — look for out/capture events with a different pane ID.
+	foundExit := false
+	foundReplacement := false
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) && !foundReplacement {
+		ev, err := fr.ReadEvent()
+		if err != nil {
+			break
+		}
+		if ev.Kind == "exit" && ev.Pane == initPane {
+			foundExit = true
+			t.Logf("initial pane %d exited", initPane)
+			continue
+		}
+		// After exit, watch for output from a replacement pane. The
+		// replacement pane also runs "sleep 0.3 && echo RESTART_DONE",
+		// so expect events ~300ms after the exit.
+		if foundExit && ev.Pane != 0 && ev.Pane != initPane {
+			if ev.Kind == "out" || ev.Kind == "capture" {
+				t.Logf("replacement pane %d: kind=%s", ev.Pane, ev.Kind)
+				foundReplacement = true
+			}
+		}
+	}
+	if !foundExit {
+		t.Error("initial pane never exited")
+	}
+	if !foundReplacement {
+		t.Error("never received replacement pane events after restart — auto-resubscribe may be broken")
+	}
+
+	// Verify session still has panes via a second connection.
+	frB := dial(t, srv)
+	handshake(t, frB)
+	if err := frB.WriteCmd(&proto.Cmd{V: 1, Kind: "list_panes", Session: "rst"}); err != nil {
+		t.Fatal(err)
+	}
+
+	hasPanes := false
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		ev, err := frB.ReadEvent()
+		if err != nil {
+			break
+		}
+		if ev.Kind == "meta" {
+			if meta, ok := ev.Meta.(map[string]any); ok {
+				if panes, ok := meta["panes"].([]any); ok && len(panes) > 0 {
+					hasPanes = true
+					for _, p := range panes {
+						if pm, ok := p.(map[string]any); ok {
+							t.Logf("session pane after restart: id=%v window=%v", pm["id"], pm["window"])
+						}
+					}
+				}
+			}
+		}
+		if ev.Kind == "ctrl_ack" {
+			break
+		}
+	}
+	if !hasPanes {
+		t.Error("session has no panes after restart — replacePaneAt may have failed")
+	}
+
+	// Kill the session to stop the restart loop.
+	_ = frB.WriteCmd(&proto.Cmd{V: 1, Kind: "kill_session", Session: "rst"})
+}
+
 // Ensure json round-trip works for Cmd/Event — proto package sanity check.
 func TestWire_ProtoRoundTrip(t *testing.T) {
 	cmd := &proto.Cmd{V: 1, Kind: "send", Pane: 3, Data: []byte("hello\n")}
