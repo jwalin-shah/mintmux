@@ -283,7 +283,12 @@ func (s *Server) handlePaneExit(p *pane.Pane) {
 	// reader goroutine: if the pane was explicitly killed, do not restart
 	// even when Restart==true.  The kill handler calls MarkExplicitKill()
 	// before Close(), so the reader goroutine sees it when OnExit fires.
-	if cfg.Restart && !p.IsExplicitKill() {
+	// Suppress restart during server shutdown to prevent orphaned panes:
+	// Server.Close snapshots s.panes before calling p.Close on each; if
+	// respawnPane adds a new pane after the snapshot it would never be
+	// cleaned up. s.closed is set before Close iterates panes, so a
+	// Load here is safe without a lock.
+	if cfg.Restart && !p.IsExplicitKill() && !s.closed.Load() {
 		s.respawnPane(p, cfg)
 		return
 	}
