@@ -38,6 +38,7 @@ func dispatch(c *Client, cmd *proto.Cmd) {
 			Env:      cmd.Env,
 			Cols:     cols,
 			Rows:     rows,
+			Restart:  cmd.Restart,
 			Counters: s.Counters,
 		})
 		if err != nil {
@@ -58,6 +59,9 @@ func dispatch(c *Client, cmd *proto.Cmd) {
 		}
 		toClose := sess.Panes()
 		for _, p := range toClose {
+			// MarkExplicitKill prevents respawn for Restart panes
+			// during explicit session kill.
+			p.MarkExplicitKill()
 			s.stopForwardersForPane(p.ID)
 			s.unregisterPane(p.ID)
 		}
@@ -188,6 +192,7 @@ func dispatch(c *Client, cmd *proto.Cmd) {
 			Env:      cmd.Env,
 			Cols:     cols,
 			Rows:     rows,
+			Restart:  cmd.Restart,
 			Counters: s.Counters,
 		})
 		if err != nil {
@@ -243,6 +248,10 @@ func dispatch(c *Client, cmd *proto.Cmd) {
 			c.ack(cmd, proto.ResultENOENT)
 			return
 		}
+		// MarkExplicitKill prevents handlePaneExit from auto-restarting
+		// a Restart pane that was explicitly killed. Must be called
+		// before Close() so the reader goroutine sees it.
+		p.MarkExplicitKill()
 		s.stopForwardersForPane(p.ID)
 		if sess, w, idx, found := s.findPaneLocation(p.ID); found {
 			sess.removePaneAt(w, idx)

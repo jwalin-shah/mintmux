@@ -62,9 +62,15 @@ func (f *Frame) SetReadDeadline(t time.Time) error {
 // WriteEvent encodes ev as a single JSONL line. Mutex scope is reduced
 // to the actual shared-state window (Encode + Flush) so JSON encoding
 // CPU work happens without holding the writer lock.
+//
+// If ev.V is zero, WriteEvent copies the Event before setting V to Version,
+// avoiding a data race when the same *Event is fanned out to multiple
+// subscribers (each of which calls WriteEvent via its own Frame).
 func (f *Frame) WriteEvent(ev *Event) error {
 	if ev.V == 0 {
-		ev.V = Version
+		ev2 := *ev
+		ev2.V = Version
+		ev = &ev2
 	}
 	if err := ValidateEvent(ev); err != nil {
 		return err
@@ -82,10 +88,13 @@ func (f *Frame) WriteEvent(ev *Event) error {
 	return f.w.Flush()
 }
 
-// WriteCmd encodes c as a single JSONL line.
+// WriteCmd encodes c as a single JSONL line. Same copy-on-zero-V pattern
+// as WriteEvent to prevent data races on shared Cmd pointers.
 func (f *Frame) WriteCmd(c *Cmd) error {
 	if c.V == 0 {
-		c.V = Version
+		c2 := *c
+		c2.V = Version
+		c = &c2
 	}
 	if err := ValidateCmd(c); err != nil {
 		return err

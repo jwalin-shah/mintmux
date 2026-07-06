@@ -56,6 +56,19 @@ func (sess *Session) removePaneAt(w *Window, idx int) bool {
 	return true
 }
 
+// replacePaneAt replaces the pane at index idx in window w with newPane.
+// Used by auto-restart to swap in a respawned pane without changing the
+// window layout.
+func (sess *Session) replacePaneAt(w *Window, idx int, newPane *pane.Pane) bool {
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	if idx < 0 || idx >= len(w.Panes) {
+		return false
+	}
+	w.Panes[idx] = newPane
+	return true
+}
+
 // eachPane calls fn for every (pane, windowID) in the session, holding
 // sess.mu.RLock for the duration.
 func (sess *Session) eachPane(fn func(*pane.Pane, uint64)) {

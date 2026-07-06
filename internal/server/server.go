@@ -265,12 +265,103 @@ func (s *Server) registerPane(p *pane.Pane) {
 // from a completed pane; explicit kill_pane/kill_session removes it.
 // A goroutine drives Close() to avoid deadlock (this callback runs on the
 // pane's own reader goroutine which Close() would otherwise wait for).
+//
+// If the pane was created with Restart==true, instead of removing it we
+// re-spawn a new pane with the same Config (but a new ID) and replace the
+// old pane in the session window. This keeps the session alive for
+// long-running orchestrators that expect a persistent PTY.
+//
+// Important: for Restart panes we do NOT call stopForwardersForPane before
+// respawning. The forwarder goroutine naturally exits when it delivers the
+// "exit" event (forwardEvents returns on ev.Kind=="exit"). Closing the
+// done channel early races with event delivery and can prevent the client
+// from ever seeing the exit event — without that transition signal the
+// test times out waiting.
 func (s *Server) handlePaneExit(p *pane.Pane) {
+	cfg := p.RestartCfg()
+	// p.IsExplicitKill() guards against kill_pane/kill_session racing the
+	// reader goroutine: if the pane was explicitly killed, do not restart
+	// even when Restart==true.  The kill handler calls MarkExplicitKill()
+	// before Close(), so the reader goroutine sees it when OnExit fires.
+	// Suppress restart during server shutdown to prevent orphaned panes:
+	// Server.Close snapshots s.panes before calling p.Close on each; if
+	// respawnPane adds a new pane after the snapshot it would never be
+	// cleaned up. s.closed is set before Close iterates panes, so a
+	// Load here is safe without a lock.
+	if cfg.Restart && !p.IsExplicitKill() && !s.closed.Load() {
+		s.respawnPane(p, cfg)
+		return
+	}
+
 	s.stopForwardersForPane(p.ID)
 	if sess, w, idx, found := s.findPaneLocation(p.ID); found {
 		sess.removePaneAt(w, idx)
 	}
 	go p.Close()
+}
+
+// respawnPane creates a replacement pane with the same Config as the
+// exited pane and swaps it into the session window. The old pane is
+// closed asynchronously.
+func (s *Server) respawnPane(old *pane.Pane, cfg pane.Config) {
+	cfg.ID = s.nextPane.Add(1)
+	newPane, err := pane.Spawn(cfg)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "mintmux: restart pane %d (session %q) failed: %v\n", old.ID, cfg.Session, err)
+		// Fall back to normal cleanup — stop forwarders, remove from
+		// window, and close. Matches the non-restart branch of
+		// handlePaneExit.
+		s.stopForwardersForPane(old.ID)
+		if sess, w, idx, found := s.findPaneLocation(old.ID); found {
+			sess.removePaneAt(w, idx)
+		}
+		go old.Close()
+		return
+	}
+
+	// Replace old pane with new pane in the session window.
+	if sess, w, idx, found := s.findPaneLocation(old.ID); found {
+		sess.replacePaneAt(w, idx, newPane)
+	}
+	s.registerPane(newPane)
+
+	// Re-subscribe clients that were watching the old pane to the new
+	// pane so they seamlessly continue receiving output. Without this,
+	// each client's forwarder goroutine exits on the "exit" event from
+	// the old pane and never sees the replacement.
+	s.resubscribePaneClients(old.ID, newPane)
+
+	go old.Close()
+}
+
+// resubscribePaneClients subscribes every client that was watching oldPaneID
+// to newPane, then cleans up the old subscription. Used by respawnPane to make
+// restart transparent to connected clients — without this, clients would
+// receive an exit event from the old pane and never see output from the
+// replacement.
+func (s *Server) resubscribePaneClients(oldPaneID uint64, newPane *pane.Pane) {
+	s.mu.RLock()
+	clients := make([]*Client, 0, len(s.clients))
+	for _, c := range s.clients {
+		clients = append(clients, c)
+	}
+	s.mu.RUnlock()
+
+	for _, c := range clients {
+		c.subsMu.Lock()
+		_, ok := c.subs[oldPaneID]
+		c.subsMu.Unlock()
+		if !ok {
+			continue
+		}
+		// Clean up the old subscription: stopForwardersForPane already
+		// closed the per-forwarder done channel; unsubscribePane drains
+		// any remaining buffered events and removes the sub from the
+		// old pane's subscriber list.
+		c.unsubscribePane(oldPaneID)
+		// Start a fresh forwarder for the replacement pane.
+		c.subscribePane(newPane)
+	}
 }
 
 func (s *Server) unregisterPane(id uint64) {

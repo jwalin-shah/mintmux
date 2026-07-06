@@ -106,6 +106,15 @@ type Pane struct {
 	// on the PTY). It is NOT called when Close() drives the teardown. The
 	// callback runs on the reader goroutine; it must not acquire pane locks.
 	OnExit func(*Pane)
+
+	// explicitKill is set by kill_pane/kill_session before Close() to
+	// prevent handlePaneExit from auto-restarting a Restart pane that
+	// was explicitly killed. Safe for concurrent use.
+	explicitKill atomic.Bool
+
+	// restartCfg stores the original Config for auto-restart panes.
+	// Read-only after Spawn; no lock needed.
+	restartCfg Config
 }
 
 // Config controls pane construction.
@@ -117,6 +126,7 @@ type Config struct {
 	Env      []string
 	Cols     uint16
 	Rows     uint16
+	Restart  bool // auto-respawn when the process exits
 	Counters *metrics.Counters
 }
 
@@ -160,6 +170,7 @@ func Spawn(cfg Config) (*Pane, error) {
 		subs:       map[uint64]*Sub{},
 		Scrollback: NewRing(RingBytes),
 		counters:   cfg.Counters,
+		restartCfg: cfg,
 	}
 	cfg.Counters.PanesCreated.Add(1)
 	p.children.Add(2)
@@ -272,6 +283,21 @@ func (p *Pane) Close() {
 
 // ExitCode returns the last observed exit status (-1 if still running).
 func (p *Pane) ExitCode() int { return int(p.exitCode.Load()) }
+
+// RestartCfg returns a copy of the Config used to spawn this pane.
+// For auto-restart panes, the caller uses this to re-spawn with the same
+// parameters (but a new ID).
+func (p *Pane) RestartCfg() Config { return p.restartCfg }
+
+// MarkExplicitKill prevents auto-restart. Call this before Close() in
+// kill_pane and kill_session to suppress the respawn that handlePaneExit
+// would otherwise trigger for Restart panes. Safe for concurrent use.
+func (p *Pane) MarkExplicitKill() { p.explicitKill.Store(true) }
+
+// IsExplicitKill reports whether MarkExplicitKill was called before this
+// pane exited. handlePaneExit uses this to skip respawn for explicitly
+// killed Restart panes.
+func (p *Pane) IsExplicitKill() bool { return p.explicitKill.Load() }
 
 // exitCodeSet returns true if Close's reap fallback should run. We use the
 // negative sentinel -1 == "not yet set" because exit codes are non-negative

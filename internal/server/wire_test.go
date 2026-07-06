@@ -299,7 +299,313 @@ func TestWire_SendAndReceive(t *testing.T) {
 	}
 }
 
-// Ensure json round-trip works for Cmd/Event — proto package sanity check.
+// TestWire_RestartKeepsSessionAlive verifies that a pane created with
+// Restart=true is automatically respawned when its process exits, and that
+// connected clients are re-subscribed to the replacement pane. Without this,
+// the session would become an empty husk and clients would lose their
+// connection — the exact bug reported for orchestrators like gnhf.
+func TestWire_RestartKeepsSessionAlive(t *testing.T) {
+	srv := startServer(t)
+
+	fr := dial(t, srv)
+	handshake(t, fr)
+
+	// Use a short sleep so the subscribe happens before the pane exits.
+	if err := fr.WriteCmd(&proto.Cmd{
+		V: 1, Kind: "new_session", Session: "rst",
+		Cmd: `sh -c "sleep 0.3 && echo RESTART_DONE"`, Restart: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ack, err := fr.ReadEvent()
+	if err != nil || ack.Result != proto.ResultOK {
+		t.Fatalf("new_session: %v %s", err, ack.Result)
+	}
+	initPane := ack.Pane
+
+	// Subscribe immediately so we're subscribed before the pane exits.
+	if err := fr.WriteCmd(&proto.Cmd{V: 1, Kind: "subscribe", Pane: initPane}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fr.ReadEvent(); err != nil {
+		t.Fatalf("subscribe ack: %v", err)
+	}
+
+	// Drain events: we expect out from the initial pane, then exit.
+	// After exit, the auto-resubscribe should connect us to the replacement
+	// pane — look for out/capture events with a different pane ID.
+	foundExit := false
+	foundReplacement := false
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) && !foundReplacement {
+		ev, err := fr.ReadEvent()
+		if err != nil {
+			break
+		}
+		if ev.Kind == "exit" && ev.Pane == initPane {
+			foundExit = true
+			t.Logf("initial pane %d exited", initPane)
+			continue
+		}
+		// After exit, watch for output from a replacement pane. The
+		// replacement pane also runs "sleep 0.3 && echo RESTART_DONE",
+		// so expect events ~300ms after the exit.
+		if foundExit && ev.Pane != 0 && ev.Pane != initPane {
+			if ev.Kind == "out" || ev.Kind == "capture" {
+				t.Logf("replacement pane %d: kind=%s", ev.Pane, ev.Kind)
+				foundReplacement = true
+			}
+		}
+	}
+	if !foundExit {
+		t.Error("initial pane never exited")
+	}
+	if !foundReplacement {
+		t.Error("never received replacement pane events after restart — auto-resubscribe may be broken")
+	}
+
+	// Verify session still has panes via a second connection.
+	frB := dial(t, srv)
+	handshake(t, frB)
+	if err := frB.WriteCmd(&proto.Cmd{V: 1, Kind: "list_panes", Session: "rst"}); err != nil {
+		t.Fatal(err)
+	}
+
+	hasPanes := false
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		ev, err := frB.ReadEvent()
+		if err != nil {
+			break
+		}
+		if ev.Kind == "meta" {
+			if meta, ok := ev.Meta.(map[string]any); ok {
+				if panes, ok := meta["panes"].([]any); ok && len(panes) > 0 {
+					hasPanes = true
+					for _, p := range panes {
+						if pm, ok := p.(map[string]any); ok {
+							t.Logf("session pane after restart: id=%v window=%v", pm["id"], pm["window"])
+						}
+					}
+				}
+			}
+		}
+		if ev.Kind == "ctrl_ack" {
+			break
+		}
+	}
+	if !hasPanes {
+		t.Error("session has no panes after restart — replacePaneAt may have failed")
+	}
+
+	// Kill the session to stop the restart loop.
+	_ = frB.WriteCmd(&proto.Cmd{V: 1, Kind: "kill_session", Session: "rst"})
+}
+
+// TestWire_KillPaneSuppressesRestart verifies that kill_pane on a
+// Restart=true pane does NOT trigger auto-restart. Without this fix
+// (the MarkExplicitKill / IsExplicitKill guard in handlePaneExit),
+// the reader goroutine OnExit callback races with Close() and
+// spawns an orphaned replacement pane.
+func TestWire_KillPaneSuppressesRestart(t *testing.T) {
+	srv := startServer(t)
+	fr := dial(t, srv)
+	handshake(t, fr)
+
+	// Create a Restart session with a long-running command.
+	if err := fr.WriteCmd(&proto.Cmd{
+		V: 1, Kind: "new_session", Session: "kp",
+		Cmd: `sleep 10`, Restart: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ack, err := fr.ReadEvent()
+	if err != nil || ack.Result != proto.ResultOK {
+		t.Fatalf("new_session: %v %s", err, ack.Result)
+	}
+	paneID := ack.Pane
+
+	// Kill the Restart pane. Must succeed without racing.
+	if err := fr.WriteCmd(&proto.Cmd{V: 1, Kind: "kill_pane", Pane: paneID}); err != nil {
+		t.Fatal(err)
+	}
+	ack, err = fr.ReadEvent()
+	if err != nil || ack.Result != proto.ResultOK {
+		t.Fatalf("kill_pane ack: %v %s", err, ack.Result)
+	}
+
+	// Second kill on the same pane ID must return ENOENT (pane was
+	// unregistered — no replacement spawned with the same ID).
+	if err := fr.WriteCmd(&proto.Cmd{V: 1, Kind: "kill_pane", Pane: paneID}); err != nil {
+		t.Fatal(err)
+	}
+	ack, err = fr.ReadEvent()
+	if err != nil || ack.Result != proto.ResultENOENT {
+		t.Errorf("second kill_pane: expected ENOENT, got %s", ack.Result)
+	}
+
+	// list_panes on a fresh connection: session should have no panes.
+	frB := dial(t, srv)
+	handshake(t, frB)
+	if err := frB.WriteCmd(&proto.Cmd{V: 1, Kind: "list_panes", Session: "kp"}); err != nil {
+		t.Fatal(err)
+	}
+	foundEmpty := false
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		ev, err := frB.ReadEvent()
+		if err != nil {
+			break
+		}
+		if ev.Kind == "meta" {
+			meta, ok := ev.Meta.(map[string]any)
+			if ok {
+				// An empty pane list serialises as JSON null (nil
+				// slice). Accept nil or empty array.
+				if panes, ok := meta["panes"].([]interface{}); ok {
+					if len(panes) == 0 {
+						foundEmpty = true
+					}
+				} else if meta["panes"] == nil {
+					foundEmpty = true
+				}
+			}
+		}
+		if ev.Kind == "ctrl_ack" {
+			break
+		}
+	}
+	if !foundEmpty {
+		t.Error("list_panes did not return empty pane list after kill_pane")
+	}
+
+	// Clean up.
+	_ = frB.WriteCmd(&proto.Cmd{V: 1, Kind: "kill_session", Session: "kp"})
+}
+
+// TestWire_KillSessionSuppressesRestart verifies that kill_session on a
+// Restart=true session does NOT spawn orphaned replacement panes. Without
+// the MarkExplicitKill guard in kill_session, each pane's OnExit callback
+// fires asynchronously after Close() and respawnPane registers a new orphaned
+// pane that is in s.panes but attached to a now-deleted session.
+func TestWire_KillSessionSuppressesRestart(t *testing.T) {
+	srv := startServer(t)
+	fr := dial(t, srv)
+	handshake(t, fr)
+
+	// Create a Restart session.
+	if err := fr.WriteCmd(&proto.Cmd{
+		V: 1, Kind: "new_session", Session: "ks",
+		Cmd: `sleep 10`, Restart: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ack, err := fr.ReadEvent()
+	if err != nil || ack.Result != proto.ResultOK {
+		t.Fatalf("new_session: %v %s", err, ack.Result)
+	}
+
+	// Kill the entire session.
+	if err := fr.WriteCmd(&proto.Cmd{V: 1, Kind: "kill_session", Session: "ks"}); err != nil {
+		t.Fatal(err)
+	}
+	ack, err = fr.ReadEvent()
+	if err != nil || ack.Result != proto.ResultOK {
+		t.Fatalf("kill_session ack: %v %s", err, ack.Result)
+	}
+
+	// Wait long enough for any orphaned restart to fire (if the guard is
+	// broken, respawnPane would create a replacement ~instantly).
+	time.Sleep(500 * time.Millisecond)
+
+	// Verify the session is gone — list_panes must return ENOENT. If an
+	// orphaned restart had fired, the session would be re-registered.
+	frB := dial(t, srv)
+	handshake(t, frB)
+	if err := frB.WriteCmd(&proto.Cmd{V: 1, Kind: "list_panes", Session: "ks"}); err != nil {
+		t.Fatal(err)
+	}
+	gotENOENT := false
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		ev, err := frB.ReadEvent()
+		if err != nil {
+			break
+		}
+		if ev.Kind == "ctrl_ack" && ev.Result == proto.ResultENOENT {
+			gotENOENT = true
+			break
+		}
+	}
+	if !gotENOENT {
+		t.Error("list_panes on killed Restart session did not return ENOENT — orphaned restart may have resurrected the session")
+	}
+}
+
+// TestWire_KillSessionViaInternalSuppressesRestart is the Lua-bridge-path
+// counterpart to TestWire_KillSessionSuppressesRestart. The previous test
+// exercises the wire dispatcher's kill_session handler; this one calls
+// server.KillSession() directly — the same entry point used by the Lua
+// bridge (mm.kill_session). Without the MarkExplicitKill guard in
+// apply.go's KillSession, the pane's OnExit handler fires during Close()
+// and respawnPane creates an orphaned replacement pane.
+func TestWire_KillSessionViaInternalSuppressesRestart(t *testing.T) {
+	srv := startServer(t)
+	fr := dial(t, srv)
+	handshake(t, fr)
+
+	// Create a Restart session via wire protocol so the pane has
+	// Restart=true AND OnExit=handlePaneExit set (the Lua NewSession path
+	// does not set OnExit, so it can't trigger the orphaned-restart bug on
+	// its own — only wire-created panes hitting the Lua KillSession path
+	// exercise this).
+	if err := fr.WriteCmd(&proto.Cmd{
+		V: 1, Kind: "new_session", Session: "lks",
+		Cmd: `sleep 10`, Restart: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ack, err := fr.ReadEvent()
+	if err != nil || ack.Result != proto.ResultOK {
+		t.Fatalf("new_session: %v %s", err, ack.Result)
+	}
+
+	// Kill via the internal path — same entry point Lua's mm.kill_session
+	// calls. This is the code path that was missing MarkExplicitKill.
+	if err := srv.KillSession("lks"); err != nil {
+		t.Fatalf("KillSession(internal): %v", err)
+	}
+
+	// Wait for any orphaned restart to fire. If MarkExplicitKill is
+	// missing, respawnPane creates a replacement ~instantly on the reader
+	// goroutine, re-registering the session.
+	time.Sleep(500 * time.Millisecond)
+
+	// Verify the session is truly gone — if an orphaned restart had fired,
+	// list_panes would succeed because the replacement pane re-registered
+	// with the same session name.
+	frB := dial(t, srv)
+	handshake(t, frB)
+	if err := frB.WriteCmd(&proto.Cmd{V: 1, Kind: "list_panes", Session: "lks"}); err != nil {
+		t.Fatal(err)
+	}
+	gotENOENT := false
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		ev, err := frB.ReadEvent()
+		if err != nil {
+			break
+		}
+		if ev.Kind == "ctrl_ack" && ev.Result == proto.ResultENOENT {
+			gotENOENT = true
+			break
+		}
+	}
+	if !gotENOENT {
+		t.Error("list_panes on internally-killed Restart session did not return ENOENT — orphaned restart may have resurrected the session (missing MarkExplicitKill in apply.go KillSession)")
+	}
+}
+
 func TestWire_ProtoRoundTrip(t *testing.T) {
 	cmd := &proto.Cmd{V: 1, Kind: "send", Pane: 3, Data: []byte("hello\n")}
 	b, err := json.Marshal(cmd)
