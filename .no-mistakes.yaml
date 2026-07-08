@@ -1,0 +1,10 @@
+# Per-repo no-mistakes overrides for mintmux.
+# Go project — deterministic commands instead of agent-driven.
+
+commands:
+  build: "go build ./..."
+  test: "go test -race ./..."
+
+test:
+  evidence:
+    store_in_repo: false
