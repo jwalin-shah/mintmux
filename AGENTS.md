@@ -65,3 +65,17 @@ See internal/lua/lua.go and internal/server/lua_bridge.go. Start with --script <
 - macOS first, cross-platform not validated.
 - Socket path is `/tmp/mintmux-<uid>.sock`; TMPDIR is intentionally ignored (macOS per-boot random dir).
 - No external deps beyond stdlib + gopher-lua.
+
+## Agent skills
+
+### Issue tracker
+
+Issues live as GitHub issues at https://github.com/jwalin-shah/mintmux. See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+Uses the canonical five-role label vocabulary (`needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`). See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context layout: one `CONTEXT.md` + `docs/adr/` at the repo root (not yet created). See `docs/agents/domain.md`.
