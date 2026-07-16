@@ -11,12 +11,12 @@ import (
 
 // ModelGroup represents a group of models and their quota status.
 type ModelGroup struct {
-	Name        string   // e.g. "GEMINI MODELS", "CLAUDE AND GPT MODELS"
-	Models      []string // e.g. ["Gemini Flash", "Gemini Pro"]
-	WeeklyPct   float64  // e.g. 97.19
-	WeeklyRemaining string // "97% remaining · Refreshes in 92h 20m"
-	FiveHourPct float64  // e.g. 100.0
-	FiveHourRemaining string // "Quota available" or "78% remaining · Refreshes in 5m"
+	Name              string   // e.g. "GEMINI MODELS", "CLAUDE AND GPT MODELS"
+	Models            []string // e.g. ["Gemini Flash", "Gemini Pro"]
+	WeeklyPct         float64  // e.g. 97.19
+	WeeklyRemaining   string   // "97% remaining · Refreshes in 92h 20m"
+	FiveHourPct       float64  // e.g. 100.0
+	FiveHourRemaining string   // "Quota available" or "78% remaining · Refreshes in 5m"
 }
 
 // Parse extracts all model groups and their quota from rendered AGY /usage output.

@@ -4,8 +4,9 @@ PTY multiplexer in Go. Clients connect over a Unix domain socket, spawn sessions
 subscribe to pane output, send bytes, resize, and signal. Used by firstmate as the
 window manager backend for all crewmates (replaces tmux).
 
-- **Language/stack:** Go 1.26.4, gopher-lua, no external deps
-- **Default branch:** `main` (local-only project, no remotes)
+- **Language/stack:** Go 1.26.4, gopher-lua, creack/pty, golang.org/x/sys
+- **Default branch:** `main`
+- **Remote:** https://github.com/jwalin-shah/mintmux.git
 - **Socket:** Unix domain socket at `/tmp/mintmux-<uid>.sock` (stable path; TMPDIR ignored)
 
 ## Build & Test [tags: build, test]
@@ -27,11 +28,17 @@ make lint               # golangci-lint (optional, skip if not installed)
 
 ## Architecture [tags: architecture, overview]
 
-Five CLI binaries under `cmd/`:
+Eleven CLI binaries under `cmd/`:
 - `cmd/mintmux` — server daemon; listens on unix socket, dispatches commands, fans out PTY events.
 - `cmd/mm-ctl` — control client: new-session, kill-session, kill-pane, list-panes, send, capture, resize, signal, ping.
 - `cmd/mm-attach` — interactive attach client.
 - `cmd/mm-send` — send literal text + Enter to a pane.
+- `cmd/mm-edit` — edit a pane's scrollback buffer.
+- `cmd/mm-enforcer` — policy enforcement agent.
+- `cmd/mm-quota` — token quota tracking client.
+- `cmd/mm-registry` — service registry client.
+- `cmd/mm-review` — code review client.
+- `cmd/mm-route` — request routing client.
 - `cmd/jsonl-watch` — polls agent-transcript JSONL files from Cursor, Claude Code, Codex, and OpenCode; emits normalized records to stdout.
 
 Internal packages:
@@ -59,12 +66,11 @@ See internal/lua/lua.go and internal/server/lua_bridge.go. Start with --script <
 
 ## Known Quirks [tags: quirks]
 
-- No remotes: local-only project.
 - Integration tests are build-tagged: go test -tags integration ./cmd/mintmux/...
 - go 1.26.4 required.
 - macOS first, cross-platform not validated.
 - Socket path is `/tmp/mintmux-<uid>.sock`; TMPDIR is intentionally ignored (macOS per-boot random dir).
-- No external deps beyond stdlib + gopher-lua.
+- External deps: gopher-lua, creack/pty, golang.org/x/sys.
 
 ## Agent skills
 

@@ -24,11 +24,11 @@ func Render(data []byte, cols, rows int) string {
 // PTY output. It tracks cursor position, handles scrolling, skips DCS/OSC
 // payloads, and maintains a flat character grid.
 type Renderer struct {
-	grid         [][]rune
-	cx, cy       int // cursor column, row (0-indexed)
-	cols, rows   int // viewport dimensions
-	savedCX      int // DECSC saved cursor column
-	savedCY      int // DECSC saved cursor row
+	grid       [][]rune
+	cx, cy     int // cursor column, row (0-indexed)
+	cols, rows int // viewport dimensions
+	savedCX    int // DECSC saved cursor column
+	savedCY    int // DECSC saved cursor row
 }
 
 // New constructs a Renderer with the given viewport size. cols/rows default
@@ -183,7 +183,6 @@ func decodeRune(data []byte) (rune, int) {
 		return 0xFFFD, 1
 	}
 }
-
 
 func (r *Renderer) String() string {
 	lines := r.Lines()

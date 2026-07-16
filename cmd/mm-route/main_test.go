@@ -532,14 +532,14 @@ func TestQuotaMultiShape(t *testing.T) {
 		}
 	}
 
-	assertPct("pioneer", 219.5/10000*100)     // 2.195%
-	assertPct("tokenrouter", 100-54.08)         // 45.92%
-	assertPct("codex", 50.0)                    // min(50,90)
-	assertPct("agy", 0.0)                       // worst(99,0)
-	assertPct("cursor", 100-68.71)              // 31.29%
-	assertPct("rpm", 1.0/1000*100)              // 0.1%
-	assertPctAbsent("fireworks")                // status-only, skipped
-	assertPctAbsent("claude-a")                 // status UNKNOWN, skipped
+	assertPct("pioneer", 219.5/10000*100) // 2.195%
+	assertPct("tokenrouter", 100-54.08)   // 45.92%
+	assertPct("codex", 50.0)              // min(50,90)
+	assertPct("agy", 0.0)                 // worst(99,0)
+	assertPct("cursor", 100-68.71)        // 31.29%
+	assertPct("rpm", 1.0/1000*100)        // 0.1%
+	assertPctAbsent("fireworks")          // status-only, skipped
+	assertPctAbsent("claude-a")           // status UNKNOWN, skipped
 
 	// Verify RemainingForProvider for providers with aliases.
 	assertRemaining := func(prov string, want float64) {
