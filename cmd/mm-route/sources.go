@@ -175,10 +175,11 @@ const assumeAvailablePct = 100.0 // unknown provider => assume full quota.
 // Overridable in tests.
 var quotaFreshness = 10 * time.Minute
 
-// quotaCommand is the live source of truth: quota-core's `quota --json`. It is
-// stateless (prints fresh JSON to stdout), so we cache its output.
+// quotaCommand is the bridge binary. It shells out to `bridge quota --json` which
+// prints the live quota snapshot to stdout. Output is cached.
 // Overridable in tests (e.g. set to "false" to force cache-only path).
-var quotaCommand = "quota"
+var quotaCommand = "bridge"
+var quotaArgs = []string{"quota", "--json"}
 
 // quotaFetch is the function that runs the live quota command. Tests replace
 // it to avoid shelling out.
@@ -225,7 +226,7 @@ func LoadQuota(cachePath string) QuotaState {
 
 // runQuotaLive invokes `quota --json` and returns its stdout.
 func runQuotaLive() ([]byte, error) {
-	out, err := exec.Command(quotaCommand, "--json").Output()
+	out, err := exec.Command(quotaCommand, quotaArgs...).Output()
 	if err != nil {
 		return nil, err
 	}
