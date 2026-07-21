@@ -48,3 +48,4 @@ cmd/mm-route/.quota-cache-*.tmp
 .tldr/
 .tldrignore
 docs/agents/
+.bridge/
