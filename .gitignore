@@ -49,3 +49,9 @@ cmd/mm-route/.quota-cache-*.tmp
 .tldrignore
 docs/agents/
 .bridge/
+*.pem
+credentials.json
+*_rsa
+.netrc
+.env.*
+.env
