@@ -60,9 +60,47 @@ See internal/lua/lua.go and internal/server/lua_bridge.go. Start with --script <
 
 ## Design Invariants [tags: invariants]
 
-- I1: outBuf only receives events from subscribed panes.
-- I6: ctrlIn and outBuf are separate channels; slow data won't stall dispatch.
-- AX-005: sync.Once-protected close is idempotent.
+All invariants are expressed as tensor equations in `docs/invariants.md` and mapped to
+orbit oracles in `docs/oracle-map.md`. The orbit oracle system lives at
+`~/projects/orbit/docs/research/`.
+
+### Invariant index
+
+| Prefix | Subsystem | File | Primary Oracle |
+|---|---|---|---|
+| I-PTY-* | PTY lifecycle | `internal/pane/pane.go` | `pty.md` |
+| I-CLOSE-* | Idempotent close (sync.Once) | `internal/pane/pane.go`, `internal/server/client.go`, `internal/server/server.go`, `internal/lua/lua.go` | `owicki-gries-oracle.md` |
+| I-PANE-* | Pane management (concurrent access) | `internal/pane/pane.go` | `owicki-gries-oracle.md` |
+| I-RING-* | Ring buffer | `internal/pane/ring.go` | `ostep-oracle.md` |
+| I-CLIENT-* | Client multiplexer | `internal/server/client.go`, `internal/server/control.go`, `internal/server/server.go` | `ousterhout-oracle.md` |
+| I-SESS-* | Session/window management | `internal/server/session.go` | `ousterhout-oracle.md` |
+| I-LUA-* | Lua sandbox | `internal/lua/lua.go`, `internal/server/lua_bridge.go` | `gvisor.md` |
+| I-PROTO-* | Protocol/wire format | `internal/proto/frame.go`, `internal/proto/proto.go` | `kernighan-plaughter-oracle.md` |
+| I-QUOTA-* | Quota management | `internal/quota/quota.go` | `ostep-oracle.md` |
+| I-SCREEN-* | Screen rendering | `internal/screen/renderer.go` | `ousterhout-oracle.md` |
+
+### Key invariants (quick reference)
+
+- **I-PTY-1**: `∀pty: master_opened → slave_opened → child_forked → master_closed → slave_closed`
+- **I-CLOSE-1**: `∀pane: Close(); Close() → no panic` (sync.Once)
+- **I-CLOSE-5**: `∀pane: send_to_closed_pane → error, not panic` (closeMu serialization)
+- **I-PANE-2**: `∀subscriber: fanout is non-blocking; full channel drops`
+- **I-RING-4**: `∀ring: Bytes() returns FIFO order`
+- **I-CLIENT-3**: `∀client: ctrlIn/ackBuf (control) and outBuf (data) are separate channels` (I6)
+- **I-LUA-1**: `∀script: only {base,table,string,math,coroutine} available`
+- **I-LUA-6**: `∀waiter: wakeup channel closed exactly once` (sync.Once)
+- **I-PROTO-1**: `∀frame: len ≤ MaxLineBytes (4 MiB)`
+- **I-QUOTA-1**: `∀quota: balance >= 0 after every operation`
+- **I-SCREEN-1**: `∀screen: mintmux does NOT render terminal output`
+
+### P0 gate (before milestone)
+
+```bash
+make p0-gate   # build + test-race + test-integration
+```
+
+All invariant equations must be provably satisfied by the source. Any violation
+is a P1 block with line-level evidence.
 
 ## Known Quirks [tags: quirks]
 
