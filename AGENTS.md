@@ -123,3 +123,4 @@ Uses the canonical five-role label vocabulary (`needs-triage`, `needs-info`, `re
 ### Domain docs
 
 Single-context layout: one `CONTEXT.md` + `docs/adr/` at the repo root (not yet created). See `docs/agents/domain.md`.
+Added ParseMultiplexerConfig utility to internal/utils.go
