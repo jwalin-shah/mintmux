@@ -45,6 +45,12 @@ Internal packages:
 - `internal/proto` — JSONL wire protocol.
 - `internal/pane` — PTY-backed pane: one process per pane, fanout to subscribers.
 - `internal/server` — multiplexer: sessions, panes, client dispatch, Lua bridge.
+
+`kill_session` is a synchronous lifecycle boundary for external supervisors. The
+wire acknowledgement is sent only after each pane completes its bounded
+SIGTERM/SIGKILL close path and child reap. Callers may still confirm that the
+session name is absent with `list-panes`, but an OK acknowledgement must not be
+issued while the pane child is still running.
 - `internal/lua` — gopher-lua runtime; mm.* table; send_blocking waiter table.
 
 ## Lua Bridge [tags: lua, scripting]

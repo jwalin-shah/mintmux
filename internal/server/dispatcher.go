@@ -66,12 +66,14 @@ func dispatch(c *Client, cmd *proto.Cmd) {
 			s.unregisterPane(p.ID)
 		}
 		s.unregisterSession(sess.Name)
+		// Do not acknowledge until every pane has completed its bounded
+		// SIGTERM/SIGKILL close path. Bridge treats this acknowledgement as
+		// the cleanup boundary and must not record success while a worker
+		// descendant is still running.
+		for _, p := range toClose {
+			p.Close()
+		}
 		c.ack(cmd, proto.ResultOK)
-		go func() {
-			for _, p := range toClose {
-				p.Close()
-			}
-		}()
 
 	case "attach":
 		sess, ok := s.sessionByName(cmd.Session)

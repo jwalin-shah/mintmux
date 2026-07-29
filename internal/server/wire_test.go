@@ -7,12 +7,16 @@ package server_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
+	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -28,8 +32,8 @@ func dial(t *testing.T, srv *server.Server) *proto.Frame {
 	t.Helper()
 	var conn net.Conn
 	var err error
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
+	pidDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(pidDeadline) {
 		conn, err = net.Dial("unix", srv.Sock)
 		if err == nil {
 			break
@@ -494,15 +498,32 @@ func TestWire_KillSessionSuppressesRestart(t *testing.T) {
 	handshake(t, fr)
 
 	// Create a Restart session.
+	pidPath := filepath.Join(t.TempDir(), "worker.pid")
+	command := fmt.Sprintf(`echo $$ > %q; trap 'exit 0' TERM; while :; do sleep 1; done`, pidPath)
 	if err := fr.WriteCmd(&proto.Cmd{
 		V: 1, Kind: "new_session", Session: "ks",
-		Cmd: `sleep 10`, Restart: true,
+		Cmd: command, Restart: true,
 	}); err != nil {
 		t.Fatal(err)
 	}
 	ack, err := fr.ReadEvent()
 	if err != nil || ack.Result != proto.ResultOK {
 		t.Fatalf("new_session: %v %s", err, ack.Result)
+	}
+	var pid int
+	pidDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(pidDeadline) {
+		body, readErr := os.ReadFile(pidPath)
+		if readErr == nil {
+			pid, readErr = strconv.Atoi(strings.TrimSpace(string(body)))
+			if readErr == nil && pid > 0 {
+				break
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if pid <= 0 {
+		t.Fatalf("worker PID was not recorded at %q", pidPath)
 	}
 
 	// Kill the entire session.
@@ -512,6 +533,9 @@ func TestWire_KillSessionSuppressesRestart(t *testing.T) {
 	ack, err = fr.ReadEvent()
 	if err != nil || ack.Result != proto.ResultOK {
 		t.Fatalf("kill_session ack: %v %s", err, ack.Result)
+	}
+	if err := syscall.Kill(pid, 0); !errors.Is(err, syscall.ESRCH) {
+		t.Fatalf("kill_session acknowledged while worker pid %d still exists: %v", pid, err)
 	}
 
 	// Wait long enough for any orphaned restart to fire (if the guard is
