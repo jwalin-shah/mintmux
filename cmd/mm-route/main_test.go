@@ -379,6 +379,18 @@ func TestMissingAPIKeyExcludesProvider(t *testing.T) {
 	}
 }
 
+func TestInvalidAPIKeyEnvNameIsUnavailable(t *testing.T) {
+	for _, name := range []string{"BAD-NAME", "BAD;echo", "9STARTS_WITH_DIGIT", ""} {
+		if credentialAvailable(Provider{Type: "api_key", KeyEnv: name}) {
+			t.Fatalf("invalid API-key environment name %q was accepted", name)
+		}
+	}
+	t.Setenv("VALID_KEY_2", "test-value")
+	if !credentialAvailable(Provider{Type: "api_key", KeyEnv: "VALID_KEY_2"}) {
+		t.Fatal("valid populated API-key environment name was rejected")
+	}
+}
+
 func TestStaleQuotaFailsClosed(t *testing.T) {
 	p := testPaths(t)
 	// Force live fetch to fail so the stale cache path is taken.
