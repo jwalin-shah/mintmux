@@ -300,6 +300,30 @@ func TestOfflineScrubsLegacyCredential(t *testing.T) {
 	}
 }
 
+func TestRouteFailsClosedWhenCacheWriteFails(t *testing.T) {
+	p := testPaths(t)
+	p.RouteCache = filepath.Join(t.TempDir(), "cache-dir")
+	if err := os.Mkdir(p.RouteCache, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := Route(Request{Role: RolePlan}, p); err == nil || !contains(err.Error(), "persist route decision") {
+		t.Fatalf("expected durable cache failure, got %v", err)
+	}
+}
+
+func TestCorruptRouteCacheFailsClosed(t *testing.T) {
+	p := testPaths(t)
+	if err := os.WriteFile(p.RouteCache, []byte("{bad"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	d := &Decision{Model: "test/model", Provider: "test", AuthType: "oauth"}
+	if err := writeCache(p.RouteCache, RolePlan, d); err == nil || !contains(err.Error(), "parsing route cache") {
+		t.Fatalf("expected corrupt cache error, got %v", err)
+	}
+}
+
 func TestConcurrentCacheWritesPreserveRoles(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "route-cache.json")
 	const writers = 12
