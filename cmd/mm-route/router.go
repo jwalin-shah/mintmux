@@ -322,7 +322,23 @@ func credentialAvailable(p Provider) bool {
 	if p.Type != "api_key" {
 		return true
 	}
+	if !validEnvName(p.KeyEnv) {
+		return false
+	}
 	return strings.TrimSpace(os.Getenv(p.KeyEnv)) != ""
+}
+
+func validEnvName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i, r := range name {
+		if (r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z') || r == '_' || (i > 0 && r >= '0' && r <= '9') {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 // applyHarnessPreference biases ranking by harness (DESIGN §3 step 6):
@@ -520,6 +536,9 @@ func validateOfflineCredentials(d *Decision) error {
 		return fmt.Errorf("offline route has no API-key environment reference")
 	}
 	for key := range d.Env {
+		if !validEnvName(key) {
+			return fmt.Errorf("offline route has invalid API-key environment reference %q", key)
+		}
 		if strings.TrimSpace(os.Getenv(key)) == "" {
 			return fmt.Errorf("offline route credential %q is unavailable in the current environment", key)
 		}
