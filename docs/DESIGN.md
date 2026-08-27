@@ -732,8 +732,8 @@ The bake-off showed Cognee (LLM-extracted knowledge graphs) at 50% accuracy vs l
 - `~/.config/mm/subscriptions.json` — single source of truth
 - `mm-registry` CLI — add/list/remove subscriptions
 - `mm-registry doctor` — read-only readiness report for inferred sessions,
-  registered model metadata, tiers, and current credential presence; never
-  prints credential values or mutates the registry
+  configured model references, registered model metadata, tiers, and current
+  credential presence; never prints credential values or mutates the registry
 - Auto-detect from `~/.local/share/opencode/auth.json` + `~/.claude/oauth/`
 
 ### Phase 1: Unified Edit (`mm-edit`, 2 days)

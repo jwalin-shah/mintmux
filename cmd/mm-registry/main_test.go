@@ -377,6 +377,38 @@ func TestInspectRegistryProviderReadinessDoesNotExposeCredential(t *testing.T) {
 	}
 }
 
+func TestConfiguredModelRefsAreHintsOnly(t *testing.T) {
+	home := t.TempDir()
+	configDir := filepath.Join(home, ".config", "opencode")
+	profilesDir := filepath.Join(configDir, "profiles")
+	if err := os.MkdirAll(profilesDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(configDir, "opencode.json"), []byte(`{"provider":{"tokenrouter":{"models":{"qwen/qwen3.5-9b":{},"z-ai/glm-5.2":{}}}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(profilesDir, "oo.json"), []byte(`{"model":"openai/gpt-5.5"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	refs := configuredModelRefs(home)
+	if len(refs) != 3 {
+		t.Fatalf("got %d model refs, want 3: %+v", len(refs), refs)
+	}
+	for _, want := range []string{"openai/gpt-5.5", "qwen/qwen3.5-9b", "z-ai/glm-5.2"} {
+		found := false
+		for _, ref := range refs {
+			if ref.Model == want {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("missing model hint %q in %+v", want, refs)
+		}
+	}
+}
+
 func containsSecret(s string) bool {
 	return strings.Contains(s, "must-not-appear") || strings.Contains(s, "TEST_PROVIDER_KEY=")
 }

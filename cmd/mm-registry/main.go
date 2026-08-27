@@ -522,13 +522,19 @@ type doctorProvider struct {
 }
 
 type doctorReport struct {
-	RegistryPath  string           `json:"registry_path"`
-	RegistryState string           `json:"registry_state"`
-	RegistryError string           `json:"registry_error,omitempty"`
-	Detections    []detection      `json:"detections,omitempty"`
-	Providers     []doctorProvider `json:"providers,omitempty"`
-	Issues        []string         `json:"issues,omitempty"`
-	NextSteps     []string         `json:"next_steps,omitempty"`
+	RegistryPath     string            `json:"registry_path"`
+	RegistryState    string            `json:"registry_state"`
+	RegistryError    string            `json:"registry_error,omitempty"`
+	Detections       []detection       `json:"detections,omitempty"`
+	ConfiguredModels []configuredModel `json:"configured_models,omitempty"`
+	Providers        []doctorProvider  `json:"providers,omitempty"`
+	Issues           []string          `json:"issues,omitempty"`
+	NextSteps        []string          `json:"next_steps,omitempty"`
+}
+
+type configuredModel struct {
+	Model  string `json:"model"`
+	Source string `json:"source"`
 }
 
 func runDoctor(args []string) {
@@ -562,9 +568,10 @@ func runDoctor(args []string) {
 
 func inspectRegistry(home, path string) doctorReport {
 	report := doctorReport{
-		RegistryPath:  path,
-		RegistryState: "missing",
-		Detections:    detect(home),
+		RegistryPath:     path,
+		RegistryState:    "missing",
+		Detections:       detect(home),
+		ConfiguredModels: configuredModelRefs(home),
 	}
 	if _, err := os.Stat(path); err == nil {
 		report.RegistryState = "valid"
@@ -630,6 +637,9 @@ func inspectRegistry(home, path string) doctorReport {
 	if len(report.Detections) > 0 && len(report.Providers) == 0 {
 		report.NextSteps = append(report.NextSteps, "review detected sessions and register only exact, verified model metadata with mm-registry add")
 	}
+	if len(report.ConfiguredModels) > 0 {
+		report.NextSteps = append(report.NextSteps, "cross-check configured model references against live provider entitlements and quota before registering them")
+	}
 	if report.RegistryState == "missing" {
 		report.NextSteps = append(report.NextSteps, "create the registry only after the provider session, model IDs, tiers, and quota source are verified")
 	}
@@ -637,6 +647,70 @@ func inspectRegistry(home, path string) doctorReport {
 		report.NextSteps = append(report.NextSteps, "refresh the approved secret/quota boundaries before routing; this report never reads secret values")
 	}
 	return report
+}
+
+// configuredModelRefs reads only model identifiers from known OpenCode config
+// files. These are hints about local configuration, not proof of entitlement,
+// quota, or authentication, and are never written into the registry here.
+func configuredModelRefs(home string) []configuredModel {
+	paths := []string{filepath.Join(home, ".config", "opencode", "opencode.json")}
+	profilesDir := filepath.Join(home, ".config", "opencode", "profiles")
+	if entries, err := os.ReadDir(profilesDir); err == nil {
+		for _, entry := range entries {
+			if !entry.IsDir() && filepath.Ext(entry.Name()) == ".json" {
+				paths = append(paths, filepath.Join(profilesDir, entry.Name()))
+			}
+		}
+	}
+	sort.Strings(paths)
+	refs := make(map[string]string)
+	for _, path := range paths {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		var root any
+		if err := json.Unmarshal(b, &root); err != nil {
+			continue
+		}
+		collectModelRefs(root, "", path, refs)
+	}
+	models := make([]configuredModel, 0, len(refs))
+	for model, source := range refs {
+		models = append(models, configuredModel{Model: model, Source: source})
+	}
+	sort.Slice(models, func(i, j int) bool {
+		if models[i].Model == models[j].Model {
+			return models[i].Source < models[j].Source
+		}
+		return models[i].Model < models[j].Model
+	})
+	return models
+}
+
+func collectModelRefs(value any, key, source string, refs map[string]string) {
+	switch node := value.(type) {
+	case map[string]any:
+		if key == "models" {
+			for model := range node {
+				if model != "" {
+					refs[model] = source
+				}
+			}
+		}
+		for childKey, child := range node {
+			if childKey == "model" || childKey == "small_model" {
+				if model, ok := child.(string); ok && model != "" {
+					refs[model] = source
+				}
+			}
+			collectModelRefs(child, childKey, source, refs)
+		}
+	case []any:
+		for _, child := range node {
+			collectModelRefs(child, key, source, refs)
+		}
+	}
 }
 
 func printDoctor(report doctorReport) {
@@ -649,6 +723,12 @@ func printDoctor(report doctorReport) {
 		fmt.Println("inferred sessions:")
 		for _, d := range report.Detections {
 			fmt.Printf("  %-18s %s\n", d.Provider, d.Reason)
+		}
+	}
+	if len(report.ConfiguredModels) > 0 {
+		fmt.Println("configured model references (not entitlement proof):")
+		for _, model := range report.ConfiguredModels {
+			fmt.Printf("  %-42s %s\n", model.Model, model.Source)
 		}
 	}
 	if len(report.Providers) > 0 {
