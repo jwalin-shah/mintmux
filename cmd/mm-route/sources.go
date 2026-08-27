@@ -138,7 +138,7 @@ type QuotaState struct {
 	Found bool
 }
 
-var staleThreshold = time.Hour // Overridable in tests. DESIGN §3: >1h stale => warn.
+var staleThreshold = time.Hour // Overridable in tests. DESIGN §3: >1h => fail closed.
 
 // quotaProviderAlias maps registry provider names to the provider keys that
 // appear in quota-core live data. Providers absent here (or absent from the
