@@ -540,6 +540,56 @@ func TestInvalidLiveQuotaIsNotCached(t *testing.T) {
 	}
 }
 
+func TestNormalizeBridgeQuotaRows(t *testing.T) {
+	bridgeRows := []byte(`[
+  {"provider":"anthropic","status":"VERIFIED","windows":{"five_hour":39,"weekly (all models)":26}},
+  {"provider":"codex","status":"VERIFIED","windows":{"primary":42,"secondary":49}},
+  {"provider":"tokenrouter","status":"VERIFIED","windows":{"credit_pool":78.4}},
+  {"provider":"pioneer","status":"UNKNOWN","reason":"Pioneer HTTP 401"}
+]`)
+	normalized, err := normalizeQuotaPayload(bridgeRows)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var snap quotaSnapshot
+	if err := json.Unmarshal(normalized, &snap); err != nil {
+		t.Fatal(err)
+	}
+	if snap.Source != "bridge quota --json --refresh" || len(snap.Providers) != 4 {
+		t.Fatalf("normalized snapshot metadata = source %q, providers %d", snap.Source, len(snap.Providers))
+	}
+	st := snap.toState()
+	if st.Stale || !st.Found {
+		t.Fatalf("normalized snapshot should be fresh and found: %+v", st)
+	}
+	if got := st.RemainingPct["claude-a"]; !within(got, 61, 0.01) {
+		t.Fatalf("anthropic remaining = %.2f, want 61", got)
+	}
+	if got := st.RemainingPct["codex"]; !within(got, 51, 0.01) {
+		t.Fatalf("codex remaining = %.2f, want 51", got)
+	}
+	if got := st.RemainingPct["tokenrouter"]; !within(got, 21.6, 0.01) {
+		t.Fatalf("tokenrouter remaining = %.2f, want 21.6", got)
+	}
+	if _, ok := st.RemainingPct["pioneer"]; ok {
+		t.Fatal("UNKNOWN provider must not produce quota capacity")
+	}
+}
+
+func TestNormalizeBridgeQuotaRejectsMalformedRows(t *testing.T) {
+	for name, input := range map[string][]byte{
+		"empty":  []byte(`[]`),
+		"no id":  []byte(`[{"status":"VERIFIED"}]`),
+		"broken": []byte(`[not-json`),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := normalizeQuotaPayload(input); err == nil {
+				t.Fatal("expected normalization error")
+			}
+		})
+	}
+}
+
 func TestRecent429SkipsProvider(t *testing.T) {
 	p := testPaths(t)
 	// Inject a recent 429 for pioneer into the shared state file.

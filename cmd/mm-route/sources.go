@@ -1,11 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -174,11 +176,12 @@ func (q QuotaState) RemainingForProvider(provider string) float64 {
 // Overridable in tests.
 var quotaFreshness = 10 * time.Minute
 
-// quotaCommand is the bridge binary. It shells out to `bridge quota --json` which
-// prints the live quota snapshot to stdout. Output is cached.
+// quotaCommand is the bridge binary. It shells out to `bridge quota --json
+// --refresh` when the local Mintmux cache is stale. Output is normalized and
+// cached.
 // Overridable in tests (e.g. set to "false" to force cache-only path).
 var quotaCommand = "bridge"
-var quotaArgs = []string{"quota", "--json"}
+var quotaArgs = []string{"quota", "--json", "--refresh"}
 
 // quotaFetch is the function that runs the live quota command. Tests replace
 // it to avoid shelling out.
@@ -238,7 +241,122 @@ func runQuotaLive() ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	return normalizeQuotaPayload(out)
+}
+
+// bridgeQuotaRow is the JSON row emitted by `bridge quota --json`. Bridge's
+// public projection is an array of rows, while mm-route's internal cache is a
+// timestamped object. Keep this conversion at the source boundary so the
+// router never silently accepts a different schema.
+type bridgeQuotaRow struct {
+	Provider string             `json:"provider"`
+	Status   string             `json:"status"`
+	Reason   string             `json:"reason,omitempty"`
+	Windows  map[string]float64 `json:"windows,omitempty"`
+}
+
+// normalizeQuotaPayload accepts the established mm-route object unchanged and
+// converts Bridge's row-array projection into that object. Bridge window
+// values are used percentages. Only explicit VERIFIED rows receive a derived
+// quota field; UNKNOWN rows remain unroutable.
+func normalizeQuotaPayload(b []byte) ([]byte, error) {
+	trimmed := bytes.TrimSpace(b)
+	if len(trimmed) == 0 {
+		return nil, fmt.Errorf("quota command returned empty output")
+	}
+	if trimmed[0] != '[' {
+		return b, nil
+	}
+
+	var rows []bridgeQuotaRow
+	if err := json.Unmarshal(trimmed, &rows); err != nil {
+		return nil, fmt.Errorf("parsing bridge quota rows: %w", err)
+	}
+	if len(rows) == 0 {
+		return nil, fmt.Errorf("bridge quota returned no provider rows")
+	}
+
+	providers := make(map[string]json.RawMessage, len(rows))
+	for _, row := range rows {
+		name := strings.TrimSpace(row.Provider)
+		if name == "" {
+			return nil, fmt.Errorf("bridge quota row has no provider")
+		}
+		key := bridgeProviderKey(name)
+		fields := map[string]any{"status": row.Status}
+		if row.Reason != "" {
+			fields["reason"] = row.Reason
+		}
+		if row.Status == "VERIFIED" {
+			switch strings.ToLower(name) {
+			case "anthropic":
+				if used, ok := maxWindow(row.Windows); ok {
+					fields["weekly_pct"] = used
+				}
+			case "codex":
+				if primary, ok := firstWindow(row.Windows, "primary", "five_hour"); ok {
+					fields["primary_pct"] = clampPct(100 - primary)
+				}
+				if secondary, ok := firstWindow(row.Windows, "secondary", "weekly"); ok {
+					fields["secondary_pct"] = clampPct(100 - secondary)
+				}
+			default:
+				if used, ok := maxWindow(row.Windows); ok {
+					fields["used_pct"] = used
+				}
+			}
+		}
+		raw, err := json.Marshal(fields)
+		if err != nil {
+			return nil, fmt.Errorf("encoding bridge quota row %q: %w", name, err)
+		}
+		providers[key] = raw
+	}
+
+	snapshot := quotaSnapshot{
+		Timestamp: time.Now().UTC().Format(time.RFC3339),
+		Source:    "bridge quota --json --refresh",
+		Providers: providers,
+	}
+	out, err := json.Marshal(snapshot)
+	if err != nil {
+		return nil, fmt.Errorf("encoding normalized quota snapshot: %w", err)
+	}
 	return out, nil
+}
+
+// bridgeProviderKey maps only the provider names Bridge actually emits to the
+// keys consumed by mm-route. Unknown names remain explicit and unroutable
+// unless a registry alias is later added deliberately.
+func bridgeProviderKey(name string) string {
+	switch strings.ToLower(name) {
+	case "anthropic":
+		return "claude-a"
+	default:
+		return name
+	}
+}
+
+func firstWindow(windows map[string]float64, names ...string) (float64, bool) {
+	for _, name := range names {
+		if value, ok := windows[name]; ok {
+			return clampPct(value), true
+		}
+	}
+	return 0, false
+}
+
+func maxWindow(windows map[string]float64) (float64, bool) {
+	max := 0.0
+	found := false
+	for _, value := range windows {
+		value = clampPct(value)
+		if !found || value > max {
+			max = value
+		}
+		found = true
+	}
+	return max, found
 }
 
 // writeQuotaCache atomically and durably writes the quota JSON to the cache
@@ -278,6 +396,7 @@ func writeQuotaCache(path string, b []byte) error {
 // timestamp and a providers map (NOT a concatenated stream).
 type quotaSnapshot struct {
 	Timestamp string                     `json:"timestamp"`
+	Source    string                     `json:"source,omitempty"`
 	Providers map[string]json.RawMessage `json:"providers"`
 }
 
@@ -332,6 +451,12 @@ func remainingFromProvider(raw json.RawMessage) (float64, bool) {
 	var m map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &m); err != nil {
 		return 0, false
+	}
+	if statusRaw, ok := m["status"]; ok {
+		var status string
+		if err := json.Unmarshal(statusRaw, &status); err == nil && status != "" && status != "VERIFIED" {
+			return 0, false
+		}
 	}
 
 	// UNKNOWN status with no quota fields -> skip and fail closed.
