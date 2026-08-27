@@ -95,7 +95,7 @@ func Route(req Request, paths Paths) (*Decision, error) {
 		return nil, err
 	}
 
-	// Step 3: read quota state (degrades to "assume available").
+	// Step 3: read quota state; unknown quota excludes the provider.
 	quota := LoadQuota(paths.QuotaCache)
 
 	tier, ok := tiers[req.Role]

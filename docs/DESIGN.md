@@ -289,7 +289,7 @@ Output (JSON):
    → per-provider remaining credit
 
 4. Filter providers:
-   - Must have >5% quota remaining
+   - Must have >5% known quota remaining; unknown quota excludes the provider
    - Must not be rate-limited (recent 429s in last 60s)
    - Must have at least one model eligible for this tier
    - If --avoid=<provider>: exclude that provider
@@ -381,7 +381,8 @@ Output (JSON):
 | Failure | Defense |
 |---|---|
 | mm-route process crashes | `--offline` flag returns last cached decision. fm-spawn.sh has hardcoded fallback models per tier as absolute last resort. |
-| quota-core data stale | Router uses cached quota snapshot. If >1h stale, logs warning but proceeds with cached data. |
+| quota-core data stale | Router uses cached quota snapshot. If >1h stale, logs a warning but proceeds with the known cached data; providers absent from the snapshot are excluded. |
+| quota-core data unavailable | Router excludes every provider rather than assuming capacity; it returns `no available models` until a quota snapshot is available. |
 | Provider returns 429 mid-task | Harness re-calls `mm-route --avoid=<provider>`. Router returns next in fallback chain. |
 | OAuth token near expiry | **Pre-emptive refresh is the primary path**: the `secret-cache-refresh` service (Layer 6) refreshes OAuth tokens at 75% of TTL, before any task touches them — an AFK agent fleet must never block mid-task on a browser. Token store uses atomic rename writes to avoid torn state. The mintmux browser pane is the **fallback only** when pre-emptive refresh fails (e.g. refresh token revoked); the router marks that provider unavailable and continues on the fallback chain rather than blocking. |
 | All providers exhausted | Router returns error. Firstmate escalates to user: "no available models for role=implement." |

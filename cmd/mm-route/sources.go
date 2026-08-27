@@ -133,8 +133,8 @@ type QuotaState struct {
 	// Stale is true if the freshest snapshot is older than staleThreshold.
 	Stale bool
 	Age   time.Duration
-	// Found is false if no quota data could be read at all (degrade to
-	// "assume available" — DESIGN §3).
+	// Found is false if no quota data could be read at all. Providers are not
+	// routable until their quota is known.
 	Found bool
 }
 
@@ -142,7 +142,7 @@ var staleThreshold = time.Hour // Overridable in tests. DESIGN §3: >1h stale =>
 
 // quotaProviderAlias maps registry provider names to the provider keys that
 // appear in quota-core live data. Providers absent here (or absent from the
-// snapshot) degrade to "assume available" (DESIGN §3 step 3).
+// snapshot) remain unknown and are excluded from routing (DESIGN §3 step 3).
 var quotaProviderAlias = map[string]string{
 	"pioneer":          "pioneer",
 	"chatgpt_plus":     "codex",
@@ -151,24 +151,23 @@ var quotaProviderAlias = map[string]string{
 	"fireworks":        "fireworks",
 }
 
-// RemainingForProvider returns the remaining percent for a registry provider,
-// degrading to assumeAvailablePct when the provider is unknown to quota-core or
-// no quota data exists at all.
+// RemainingForProvider returns the remaining percent for a registry provider.
+// An unknown provider, missing alias, missing snapshot entry, or absent quota
+// snapshot returns zero so rankCandidates fails closed rather than routing on
+// an unverified budget.
 func (q QuotaState) RemainingForProvider(provider string) float64 {
 	if !q.Found {
-		return assumeAvailablePct
+		return 0
 	}
 	alias, ok := quotaProviderAlias[provider]
 	if !ok {
-		return assumeAvailablePct
+		return 0
 	}
 	if pct, ok := q.RemainingPct[alias]; ok {
 		return pct
 	}
-	return assumeAvailablePct
+	return 0
 }
-
-const assumeAvailablePct = 100.0 // unknown provider => assume full quota.
 
 // quotaFreshness is how long the cache file is trusted before re-invoking the
 // live `quota --json` command. The cache-refresh LaunchAgent runs every 10 min.
@@ -192,7 +191,7 @@ var quotaFetch = runQuotaLive
 //  2. Otherwise invoke `quota --json` live, write the result to the cache
 //     atomically, and parse it.
 //  3. If the live command is unavailable, fall back to a stale cache if present,
-//     else Found=false so callers assume availability (DESIGN §3).
+//     else Found=false so callers exclude every provider (fail closed).
 func LoadQuota(cachePath string) QuotaState {
 	if b, err := os.ReadFile(cachePath); err == nil && len(b) > 0 {
 		if snap, ok := parseSnapshot(b); ok {
@@ -212,7 +211,7 @@ func LoadQuota(cachePath string) QuotaState {
 				return snap.toState()
 			}
 		}
-		fmt.Fprintln(os.Stderr, "assuming all providers available")
+		fmt.Fprintln(os.Stderr, "no quota snapshot available; excluding all providers")
 		return QuotaState{Found: false}
 	}
 
@@ -313,7 +312,7 @@ func remainingFromProvider(raw json.RawMessage) (float64, bool) {
 		return 0, false
 	}
 
-	// UNKNOWN status with no quota fields -> skip (assume available).
+	// UNKNOWN status with no quota fields -> skip and fail closed.
 	// pioneer: remaining_credits / credit_limit.
 	if rem, ok := numField(m, "remaining_credits"); ok {
 		if lim, ok := numField(m, "credit_limit"); ok && lim > 0 {
