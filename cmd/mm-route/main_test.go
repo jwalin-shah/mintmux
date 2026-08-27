@@ -524,6 +524,31 @@ func TestEnvRenderEvalable(t *testing.T) {
 	}
 }
 
+func TestRenderDoesNotExposeCredentials(t *testing.T) {
+	d, err := Route(Request{Role: RolePlan}, testPaths(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	jsonOut, err := render(d, "json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	envOut := renderEnv(d)
+	for _, secret := range []string{"test-pioneer-key", "test-tokenrouter-key", "test-anthropic-key"} {
+		if contains(jsonOut, secret) || contains(envOut, secret) {
+			t.Fatalf("rendered route leaked credential %q", secret)
+		}
+	}
+	for key, value := range d.Env {
+		if value != "" {
+			t.Fatalf("decision retained credential value for %s", key)
+		}
+		if !contains(envOut, fmt.Sprintf("${%s:?required by mm-route}", key)) {
+			t.Fatalf("env output did not assert credential presence for %s:\n%s", key, envOut)
+		}
+	}
+}
+
 func contains(s, sub string) bool {
 	return len(s) >= len(sub) && (s == sub || indexOf(s, sub) >= 0)
 }
