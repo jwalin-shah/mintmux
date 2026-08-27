@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"time"
 )
 
@@ -216,6 +217,14 @@ func rankCandidates(reg *Registry, quota QuotaState, rlState RateLimitState, tie
 		if !ok {
 			continue
 		}
+		// API-key providers are not usable until their referenced secret is
+		// actually present in the process environment. The registry stores only
+		// the variable name, never the secret itself; selecting a provider with
+		// an empty key would produce a misleading route and fail later in a
+		// harness. OAuth providers own their credential outside this process.
+		if !credentialAvailable(prov) {
+			continue
+		}
 		// Step 6: harness preference acts as a hard filter when a provider
 		// declares harness affinity and the requested harness is incompatible.
 		if !harnessCompatible(prov, req.Harness) {
@@ -304,6 +313,13 @@ func harnessCompatible(p Provider, harness string) bool {
 		}
 	}
 	return false
+}
+
+func credentialAvailable(p Provider) bool {
+	if p.Type != "api_key" {
+		return true
+	}
+	return strings.TrimSpace(os.Getenv(p.KeyEnv)) != ""
 }
 
 // applyHarnessPreference biases ranking by harness (DESIGN §3 step 6):
