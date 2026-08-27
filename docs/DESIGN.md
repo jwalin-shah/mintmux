@@ -274,9 +274,10 @@ emits a shell presence assertion and never prints the secret. Credentials are
 resolved by the approved secret boundary, not by Mintmux's registry or route
 JSON. Offline decisions re-check the current parent environment and scrub
 legacy cached values before returning them. Route-cache files are written with
-private permissions. A corrupt existing cache or any cache-write failure is
-fatal: the router does not report a successful decision after losing its
-durable last-known-good state, and it never silently replaces malformed state.
+private permissions. A corrupt or schema-invalid existing cache, or any
+cache-write failure, is fatal: the router does not report a successful decision
+after losing its durable last-known-good state, and it never silently replaces
+malformed state.
 
 ### Four tiers
 

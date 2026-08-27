@@ -307,20 +307,40 @@ func TestRouteFailsClosedWhenCacheWriteFails(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := Route(Request{Role: RolePlan}, p); err == nil || !contains(err.Error(), "persist route decision") {
+	decision, err := Route(Request{Role: RolePlan}, p)
+	if err == nil || !contains(err.Error(), "persist route decision") {
 		t.Fatalf("expected durable cache failure, got %v", err)
+	}
+	if decision != nil {
+		t.Fatal("route returned a decision after durable cache failure")
 	}
 }
 
 func TestCorruptRouteCacheFailsClosed(t *testing.T) {
 	p := testPaths(t)
-	if err := os.WriteFile(p.RouteCache, []byte("{bad"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
 	d := &Decision{Model: "test/model", Provider: "test", AuthType: "oauth"}
-	if err := writeCache(p.RouteCache, RolePlan, d); err == nil || !contains(err.Error(), "parsing route cache") {
-		t.Fatalf("expected corrupt cache error, got %v", err)
+	for _, corrupt := range []string{"{bad", "null", "{}", `{"roles":null}`} {
+		t.Run(corrupt, func(t *testing.T) {
+			if err := os.WriteFile(p.RouteCache, []byte(corrupt), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			before, err := os.ReadFile(p.RouteCache)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			err = writeCache(p.RouteCache, RolePlan, d)
+			if err == nil || !contains(err.Error(), "parsing route cache") {
+				t.Fatalf("expected corrupt cache error, got %v", err)
+			}
+			after, err := os.ReadFile(p.RouteCache)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(after) != string(before) {
+				t.Fatalf("corrupt cache was modified: before %q after %q", before, after)
+			}
+		})
 	}
 }
 
