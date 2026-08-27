@@ -255,7 +255,7 @@ Output (JSON):
   "endpoint": "https://api.tokenrouter.com/v1",
   "auth_type": "api_key",
   "env": {
-    "TOKENROUTER_API_KEY": "sk-tr-..."
+    "TOKENROUTER_API_KEY": ""
   },
   "fallback_chain": [
     {"model": "pioneer/claude-opus-4-8", "provider": "pioneer", ...},
@@ -267,6 +267,12 @@ Output (JSON):
   "rate_limit": {"requests_per_hour": 50, "remaining": 47}
 }
 ```
+
+The `env` values are intentionally redacted in routing output. The selected
+API-key variable must already exist in the parent environment; `--format=env`
+emits a shell presence assertion and never prints the secret. Credentials are
+resolved by the approved secret boundary, not by Mintmux's registry or route
+JSON.
 
 ### Four tiers
 

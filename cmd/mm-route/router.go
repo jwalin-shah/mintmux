@@ -380,16 +380,17 @@ func toCandidates(chain []scored) []Candidate {
 	return out
 }
 
-// envFor returns the environment the harness must export to use the provider.
-// API-key providers emit KEY_ENV=<resolved value or placeholder>. OAuth
-// providers emit no key (the harness owns the token).
+// envFor returns the provider environment names required by the harness.
+// API-key values intentionally never cross the routing output boundary. The
+// harness must inherit the already-loaded value from its parent environment;
+// renderEnv emits a presence assertion for it. OAuth providers emit no key
+// because the harness owns that credential.
 func envFor(reg *Registry, provider string) map[string]string {
 	p, ok := reg.Providers[provider]
 	if !ok || p.KeyEnv == "" {
 		return map[string]string{}
 	}
-	val := os.Getenv(p.KeyEnv)
-	return map[string]string{p.KeyEnv: val}
+	return map[string]string{p.KeyEnv: ""}
 }
 
 // rateLimitInfo reports the provider's request budget from the registry and the

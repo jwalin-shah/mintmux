@@ -227,10 +227,10 @@ Output (JSON):
   "model": "tokenrouter/anthropic/claude-sonnet-4-6",
   "provider": "tokenrouter",
   "endpoint": "https://api.tokenrouter.com/v1",
-  "auth_type": "api_key",
-  "env": {
-    "TOKENROUTER_API_KEY": "sk-tr-..."
-  },
+      "auth_type": "api_key",
+      "env": {
+        "TOKENROUTER_API_KEY": ""
+      },
   "fallback_chain": [
     { "model": "pioneer/claude-opus-4-8", "provider": "pioneer", ... },
     { "model": "tokenrouter/anthropic/claude-sonnet-4-6", ... }
@@ -239,6 +239,10 @@ Output (JSON):
   "cost_per_mtok": "$3/$15"
 }
 ```
+
+The `env` values are redacted by contract. API-key routes require the named
+variable to exist in the parent environment, and `--format=env` emits only a
+shell presence assertion; Mintmux never serializes or prints the secret.
 
 ### Subscription registry
 

@@ -8,7 +8,7 @@ import (
 )
 
 // render formats a decision as JSON (the §3 contract) or as shell-evalable
-// `export KEY=val` lines.
+// environment lines. Secret values are never serialized by either format.
 func render(d *Decision, format string) (string, error) {
 	switch format {
 	case "json":
@@ -29,14 +29,15 @@ func render(d *Decision, format string) (string, error) {
 func renderEnv(d *Decision) string {
 	var b strings.Builder
 
-	// Provider auth keys first (the env block from the contract).
+	// Provider auth names first. Keep the value in the caller's environment;
+	// assert its presence without expanding it into command output.
 	keys := make([]string, 0, len(d.Env))
 	for k := range d.Env {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
 	for _, k := range keys {
-		fmt.Fprintf(&b, "export %s=%s\n", k, shellQuote(d.Env[k]))
+		fmt.Fprintf(&b, "export %s=\"${%s:?required by mm-route}\"\n", k, k)
 	}
 
 	fmt.Fprintf(&b, "export MM_ROUTE_MODEL=%s\n", shellQuote(d.Model))
