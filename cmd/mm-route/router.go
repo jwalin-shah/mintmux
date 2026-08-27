@@ -474,16 +474,19 @@ func writeCache(path, role string, d *Decision) error {
 		return err
 	}
 	return withRouteCacheLock(path, true, func() error {
-		rc := routeCache{Roles: map[string]*Decision{}}
+		var rc routeCache
 		if b, err := os.ReadFile(path); err == nil {
 			if err := json.Unmarshal(b, &rc); err != nil {
 				return fmt.Errorf("parsing route cache %s: %w", path, err)
 			}
 			if rc.Roles == nil {
-				rc.Roles = map[string]*Decision{}
+				return fmt.Errorf("parsing route cache %s: missing roles object", path)
 			}
 		} else if !os.IsNotExist(err) {
 			return err
+		}
+		if rc.Roles == nil {
+			rc.Roles = map[string]*Decision{}
 		}
 		// Never persist a resolved credential, even if a caller constructs a
 		// Decision from an older or non-router code path. The cache stores only
