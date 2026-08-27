@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -303,6 +304,62 @@ func TestDetectClaudePresent(t *testing.T) {
 	if !found {
 		t.Errorf("expected anthropic_direct detection, got %v", dets)
 	}
+}
+
+func TestInspectRegistryMissingReportsDetectionsWithoutSecrets(t *testing.T) {
+	home := t.TempDir()
+	authPath := filepath.Join(home, ".local", "share", "opencode", "auth.json")
+	if err := os.MkdirAll(filepath.Dir(authPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(authPath, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	report := inspectRegistry(home, filepath.Join(home, ".config", "mm", "subscriptions.json"))
+	if report.RegistryState != "missing" {
+		t.Fatalf("registry state = %q, want missing", report.RegistryState)
+	}
+	if len(report.Detections) == 0 {
+		t.Fatal("expected inferred session detection")
+	}
+	if len(report.NextSteps) == 0 {
+		t.Fatal("expected actionable next steps")
+	}
+	for _, step := range report.NextSteps {
+		if containsSecret(step) {
+			t.Fatalf("next step contains secret-like output: %q", step)
+		}
+	}
+}
+
+func TestInspectRegistryProviderReadinessDoesNotExposeCredential(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("TEST_PROVIDER_KEY", "must-not-appear")
+	path := filepath.Join(home, ".config", "mm", "subscriptions.json")
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	body := `{"providers":{"test":{"type":"api_key","key_env":"TEST_PROVIDER_KEY","available_models":{"model":{}},"tiers":["plan"]}}}`
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	report := inspectRegistry(home, path)
+	if len(report.Providers) != 1 || !report.Providers[0].CredentialPresent {
+		t.Fatalf("credential presence not reported safely: %+v", report.Providers)
+	}
+	out, err := json.Marshal(report)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(out), "must-not-appear") {
+		t.Fatal("doctor report exposed credential value")
+	}
+}
+
+func containsSecret(s string) bool {
+	return strings.Contains(s, "must-not-appear") || strings.Contains(s, "TEST_PROVIDER_KEY=")
 }
 
 // TestStringOrSliceRoundTrip proves the harness field survives marshal+unmarshal.
