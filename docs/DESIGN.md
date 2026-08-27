@@ -272,7 +272,9 @@ The `env` values are intentionally redacted in routing output. The selected
 API-key variable must already exist in the parent environment; `--format=env`
 emits a shell presence assertion and never prints the secret. Credentials are
 resolved by the approved secret boundary, not by Mintmux's registry or route
-JSON.
+JSON. Offline decisions re-check the current parent environment and scrub
+legacy cached values before returning them. Route-cache files are written with
+private permissions.
 
 ### Four tiers
 

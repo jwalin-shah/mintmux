@@ -87,6 +87,9 @@ func Route(req Request, paths Paths) (*Decision, error) {
 		if err != nil {
 			return nil, fmt.Errorf("offline mode: %w", err)
 		}
+		if err := validateOfflineCredentials(d); err != nil {
+			return nil, fmt.Errorf("offline mode: %w", err)
+		}
 		return d, nil
 	}
 
@@ -448,7 +451,7 @@ type routeCache struct {
 }
 
 func writeCache(path, role string, d *Decision) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
 	rc := routeCache{Roles: map[string]*Decision{}}
@@ -458,14 +461,19 @@ func writeCache(path, role string, d *Decision) error {
 			rc.Roles = map[string]*Decision{}
 		}
 	}
-	rc.Roles[role] = d
+	// Never persist a resolved credential, even if a caller constructs a
+	// Decision from an older or non-router code path. The cache stores only the
+	// names of inherited environment variables.
+	cached := *d
+	cached.Env = redactedEnv(d.Env)
+	rc.Roles[role] = &cached
 	b, err := json.MarshalIndent(rc, "", "  ")
 	if err != nil {
 		return err
 	}
 	// Atomic write: temp + rename (DESIGN §5 atomic-write discipline).
 	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o644); err != nil {
+	if err := os.WriteFile(tmp, b, 0o600); err != nil {
 		return err
 	}
 	return os.Rename(tmp, path)
@@ -487,5 +495,34 @@ func readCache(path, role string) (*Decision, error) {
 	if !ok || d == nil {
 		return nil, fmt.Errorf("no cached decision for role=%s", role)
 	}
+	// A cache created before credential redaction may contain a value. Scrub it
+	// before any caller can render the decision.
+	d.Env = redactedEnv(d.Env)
 	return d, nil
+}
+
+func redactedEnv(env map[string]string) map[string]string {
+	if len(env) == 0 {
+		return map[string]string{}
+	}
+	out := make(map[string]string, len(env))
+	for key := range env {
+		out[key] = ""
+	}
+	return out
+}
+
+func validateOfflineCredentials(d *Decision) error {
+	if d.AuthType != "api_key" {
+		return nil
+	}
+	if len(d.Env) == 0 {
+		return fmt.Errorf("offline route has no API-key environment reference")
+	}
+	for key := range d.Env {
+		if strings.TrimSpace(os.Getenv(key)) == "" {
+			return fmt.Errorf("offline route credential %q is unavailable in the current environment", key)
+		}
+	}
+	return nil
 }

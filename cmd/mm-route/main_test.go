@@ -253,6 +253,53 @@ func TestOfflineNoCacheClearError(t *testing.T) {
 	}
 }
 
+func TestOfflineRequiresCurrentAPIKey(t *testing.T) {
+	p := testPaths(t)
+	if _, err := Route(Request{Role: RolePlan}, p); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PIONEER_API_KEY", "")
+	p.Subscriptions = filepath.Join(t.TempDir(), "missing.json")
+	if _, err := Route(Request{Role: RolePlan, Offline: true}, p); err == nil {
+		t.Fatal("offline route must reject a missing current API key")
+	}
+}
+
+func TestOfflineScrubsLegacyCredential(t *testing.T) {
+	p := testPaths(t)
+	const legacySecret = "legacy-secret-must-not-render"
+	legacy := &Decision{
+		Model:    "pioneer/claude-opus-4-2",
+		Provider: "pioneer",
+		AuthType: "api_key",
+		Env:      map[string]string{"PIONEER_API_KEY": legacySecret},
+	}
+	if err := writeCache(p.RouteCache, RolePlan, legacy); err != nil {
+		t.Fatal(err)
+	}
+	d, err := Route(Request{Role: RolePlan, Offline: true}, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jsonOut, err := render(d, "json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if contains(jsonOut, legacySecret) || contains(renderEnv(d), legacySecret) {
+		t.Fatalf("offline route rendered legacy credential:\n%s", jsonOut)
+	}
+	if d.Env["PIONEER_API_KEY"] != "" {
+		t.Fatal("legacy credential was not scrubbed from cached decision")
+	}
+	info, err := os.Stat(p.RouteCache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := info.Mode().Perm(); got != 0o600 {
+		t.Fatalf("route cache permissions = %o, want 600", got)
+	}
+}
+
 func TestAllExhaustedReturnsError(t *testing.T) {
 	// A registry whose only provider doesn't support the requested role.
 	dir := t.TempDir()

@@ -243,6 +243,8 @@ Output (JSON):
 The `env` values are redacted by contract. API-key routes require the named
 variable to exist in the parent environment, and `--format=env` emits only a
 shell presence assertion; Mintmux never serializes or prints the secret.
+Offline routes re-check the current environment, scrub legacy cached values,
+and write private route-cache files.
 
 ### Subscription registry
 
