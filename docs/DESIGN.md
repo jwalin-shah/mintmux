@@ -843,7 +843,8 @@ The six open issues are resolved below. Each has a verdict and the reasoning.
    8 chars would suffice; 12 is conservative headroom. No change needed — see §2.
 
 3. **Router daemon vs CLI → CLI + `flock`'d state file for Phase 2.**
-   The `/tmp/mm/rate-limits.json` race is real but solved with advisory locks —
+   The `/tmp/mm/rate-limits.json` race is real but solved with advisory locks;
+   the state file is private and synced after writes —
    reuse the exact pattern mm-edit already uses. A daemon adds a lifecycle, crash
    recovery, and a socket to manage (a second mintmux) on a pure performance
    hypothesis. Only promote to daemon if Phase 5 shows per-spawn latency is material.

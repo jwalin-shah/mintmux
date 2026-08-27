@@ -41,11 +41,15 @@ const recent429Window = 60 * time.Second
 // openRateLimitFile opens (creating if needed) the shared state file and takes
 // an exclusive advisory lock. The caller MUST call close().
 func openRateLimitFile(path string) (*rateLimitFile, error) {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, err
 	}
-	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o644)
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
 	if err != nil {
+		return nil, err
+	}
+	if err := f.Chmod(0o600); err != nil {
+		f.Close()
 		return nil, err
 	}
 	// Exclusive advisory lock; blocks until other holders release.
@@ -99,8 +103,10 @@ func (r *rateLimitFile) write(st RateLimitState, now time.Time) error {
 	if _, err := r.f.Seek(0, 0); err != nil {
 		return err
 	}
-	_, err = r.f.Write(b)
-	return err
+	if _, err = r.f.Write(b); err != nil {
+		return err
+	}
+	return r.f.Sync()
 }
 
 // pruneState drops request/429 timestamps older than pruneHorizon.

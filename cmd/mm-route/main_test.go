@@ -527,6 +527,25 @@ func TestConcurrentRateLimitWritesFlock(t *testing.T) {
 	}
 }
 
+func TestRateLimitFileIsPrivate(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "rate-limits.json")
+	if err := os.WriteFile(path, []byte("{}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rlf, err := openRateLimitFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rlf.close()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := info.Mode().Perm(); got != 0o600 {
+		t.Fatalf("rate-limit file permissions = %o, want 600", got)
+	}
+}
+
 func TestNearRateLimitSkipsToSecondary(t *testing.T) {
 	p := testPaths(t)
 	// Pioneer's registry budget is 10/min. Record 7 requests in the last
