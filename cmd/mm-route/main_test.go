@@ -145,24 +145,16 @@ func TestImplementReturnsCheap(t *testing.T) {
 	}
 }
 
-func TestImplementChoosesCheapestExpectedTotalNotPerToken(t *testing.T) {
-	// Force only paid implement providers eligible by avoiding the free ones.
-	// deepseek-v4-flash (0.14/0.28) must beat fireworks deepseek-v4 (0.27/1.10)
-	// AND minimax-m3 (0.30/1.20) on expected TOTAL cost.
+func TestImplementSkipsUnverifiedSubscription(t *testing.T) {
+	// A flat-rate subscription is not eligible merely because its model cost is
+	// zero. Without a quota-core alias and snapshot, it must be excluded.
 	p := testPaths(t)
 	d, err := Route(Request{Role: RoleImplement, Avoid: "chatgpt_plus"}, p)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// chatgpt_plus avoided; copilot is also $0 and should still win.
-	if d.Provider != "copilot" {
-		t.Fatalf("with chatgpt_plus avoided, next $0 provider copilot should win, got %s", d.Provider)
-	}
-	// Now avoid both free providers: cheapest paid should be tokenrouter flash.
-	d2, err := Route(Request{Role: RoleImplement, Avoid: "chatgpt_plus"}, p)
-	_ = d2
-	if err != nil {
-		t.Fatal(err)
+	if d.Provider != "tokenrouter" {
+		t.Fatalf("unverified copilot must be skipped, got %s", d.Provider)
 	}
 }
 
@@ -179,7 +171,11 @@ func TestImplementPaidRankingByTotalCost(t *testing.T) {
 	}}`
 	sub := filepath.Join(dir, "s.json")
 	os.WriteFile(sub, []byte(reg), 0o644)
-	p := Paths{Subscriptions: sub, RouteCache: filepath.Join(dir, "c.json"), RateLimits: filepath.Join(dir, "rl.json")}
+	quota := filepath.Join(dir, "quota.json")
+	quotaJSON := `{"timestamp":"` + time.Now().UTC().Format(time.RFC3339) + `",
+  "providers":{"tokenrouter":{"used_pct":10},"fireworks":{"rpm_remaining":90,"rpm_limit":100}}}`
+	os.WriteFile(quota, []byte(quotaJSON), 0o644)
+	p := Paths{Subscriptions: sub, QuotaCache: quota, RouteCache: filepath.Join(dir, "c.json"), RateLimits: filepath.Join(dir, "rl.json")}
 	d, err := Route(Request{Role: RoleImplement}, p)
 	if err != nil {
 		t.Fatal(err)
@@ -282,11 +278,28 @@ func TestMissingSubscriptionsClearError(t *testing.T) {
 	}
 }
 
+func TestUnknownQuotaFailsClosed(t *testing.T) {
+	p := testPaths(t)
+	if err := os.Remove(p.QuotaCache); err != nil {
+		t.Fatal(err)
+	}
+	quotaFetch = func() ([]byte, error) { return nil, fmt.Errorf("no quota binary") }
+	defer func() { quotaFetch = runQuotaLive }()
+
+	_, err := Route(Request{Role: RolePlan}, p)
+	if err == nil {
+		t.Fatal("unknown quota must not produce a route")
+	}
+	if want := "no available models for role=plan"; err.Error() != want {
+		t.Fatalf("error = %q, want %q", err.Error(), want)
+	}
+}
+
 func TestQuotaFilterExcludesLowQuota(t *testing.T) {
 	p := testPaths(t)
 	// pioneer at 2% remaining (used_pct 98) must be filtered out for plan.
 	quota := `{"timestamp":"` + time.Now().UTC().Format(time.RFC3339) + `",
-	  "providers":{"pioneer":{"remaining_credits":200,"credit_limit":10000}}}`
+	  "providers":{"pioneer":{"remaining_credits":200,"credit_limit":10000},"tokenrouter":{"used_pct":10}}}`
 	qf := filepath.Join(t.TempDir(), "quota.json")
 	os.WriteFile(qf, []byte(quota), 0o644)
 	p.QuotaCache = qf
@@ -553,12 +566,12 @@ func TestQuotaMultiShape(t *testing.T) {
 	assertRemaining("pioneer", 219.5/10000*100)
 	assertRemaining("tokenrouter", 100-54.08)
 	assertRemaining("chatgpt_plus", 50.0)
-	assertRemaining("anthropic_direct", assumeAvailablePct) // claude-a skipped
-	assertRemaining("fireworks", assumeAvailablePct)        // fireworks skipped
+	assertRemaining("anthropic_direct", 0) // claude-a skipped
+	assertRemaining("fireworks", 0)        // fireworks skipped
 
-	// Providers with no alias: always assumeAvailablePct.
-	assertRemaining("copilot", assumeAvailablePct)
-	assertRemaining("cursor", assumeAvailablePct)
+	// Providers with no alias fail closed.
+	assertRemaining("copilot", 0)
+	assertRemaining("cursor", 0)
 }
 
 func within(got, want, eps float64) bool {
