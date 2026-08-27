@@ -104,11 +104,12 @@ func TestLoadMissingFileIsEmpty(t *testing.T) {
 
 func TestLoadRejectsMalformed(t *testing.T) {
 	cases := map[string]string{
-		"invalid json":     `{ not json `,
-		"oauth no harness": `{"providers":{"x":{"type":"oauth"}}}`,
-		"api_key no env":   `{"providers":{"x":{"type":"api_key"}}}`,
-		"bad type":         `{"providers":{"x":{"type":"banana","key_env":"K"}}}`,
-		"unknown field":    `{"providers":{"x":{"type":"api_key","key_env":"K","bogus":1}}}`,
+		"invalid json":        `{ not json `,
+		"oauth no harness":    `{"providers":{"x":{"type":"oauth"}}}`,
+		"api_key no env":      `{"providers":{"x":{"type":"api_key"}}}`,
+		"api_key invalid env": `{"providers":{"x":{"type":"api_key","key_env":"BAD;echo"}}}`,
+		"bad type":            `{"providers":{"x":{"type":"banana","key_env":"K"}}}`,
+		"unknown field":       `{"providers":{"x":{"type":"api_key","key_env":"K","bogus":1}}}`,
 	}
 	for name, body := range cases {
 		t.Run(name, func(t *testing.T) {

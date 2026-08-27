@@ -182,6 +182,9 @@ func (r *Registry) validate() error {
 			if p.KeyEnv == "" {
 				return fmt.Errorf("provider %q is api_key but has no key_env", name)
 			}
+			if !validEnvName(p.KeyEnv) {
+				return fmt.Errorf("provider %q has invalid key_env %q", name, p.KeyEnv)
+			}
 		case "oauth":
 			if len(p.Harness) == 0 {
 				return fmt.Errorf("provider %q is oauth but has no harness", name)
@@ -191,6 +194,22 @@ func (r *Registry) validate() error {
 		}
 	}
 	return nil
+}
+
+// validEnvName accepts the portable shell variable-name subset used by
+// --format=env. Registry data is local input, but invalid names must be
+// rejected before they can reach a shell-rendering boundary.
+func validEnvName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i, r := range name {
+		if (r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z') || r == '_' || (i > 0 && r >= '0' && r <= '9') {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 // saveRegistry writes the registry atomically: marshal -> temp file in the
