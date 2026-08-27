@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -470,51 +471,96 @@ func writeCache(path, role string, d *Decision) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
-	rc := routeCache{Roles: map[string]*Decision{}}
-	if b, err := os.ReadFile(path); err == nil {
-		_ = json.Unmarshal(b, &rc)
-		if rc.Roles == nil {
-			rc.Roles = map[string]*Decision{}
+	return withRouteCacheLock(path, true, func() error {
+		rc := routeCache{Roles: map[string]*Decision{}}
+		if b, err := os.ReadFile(path); err == nil {
+			_ = json.Unmarshal(b, &rc)
+			if rc.Roles == nil {
+				rc.Roles = map[string]*Decision{}
+			}
 		}
-	}
-	// Never persist a resolved credential, even if a caller constructs a
-	// Decision from an older or non-router code path. The cache stores only the
-	// names of inherited environment variables.
-	cached := *d
-	cached.Env = redactedEnv(d.Env)
-	rc.Roles[role] = &cached
-	b, err := json.MarshalIndent(rc, "", "  ")
-	if err != nil {
-		return err
-	}
-	// Atomic write: temp + rename (DESIGN §5 atomic-write discipline).
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
+		// Never persist a resolved credential, even if a caller constructs a
+		// Decision from an older or non-router code path. The cache stores only
+		// the names of inherited environment variables.
+		cached := *d
+		cached.Env = redactedEnv(d.Env)
+		rc.Roles[role] = &cached
+		b, err := json.MarshalIndent(rc, "", "  ")
+		if err != nil {
+			return err
+		}
+		// Atomic write: unique private temp + rename (DESIGN §5).
+		tmp, err := os.CreateTemp(filepath.Dir(path), ".route-cache-*.tmp")
+		if err != nil {
+			return err
+		}
+		tmpName := tmp.Name()
+		defer os.Remove(tmpName)
+		if err := tmp.Chmod(0o600); err != nil {
+			tmp.Close()
+			return err
+		}
+		if _, err := tmp.Write(b); err != nil {
+			tmp.Close()
+			return err
+		}
+		if err := tmp.Sync(); err != nil {
+			tmp.Close()
+			return err
+		}
+		if err := tmp.Close(); err != nil {
+			return err
+		}
+		return os.Rename(tmpName, path)
+	})
 }
 
 func readCache(path, role string) (*Decision, error) {
-	b, err := os.ReadFile(path)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, fmt.Errorf("no route cache at %s — run mm-route online once to populate it", path)
+	var d *Decision
+	err := withRouteCacheLock(path, false, func() error {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return fmt.Errorf("no route cache at %s — run mm-route online once to populate it", path)
+			}
+			return err
 		}
-		return nil, err
+		var rc routeCache
+		if err := json.Unmarshal(b, &rc); err != nil {
+			return fmt.Errorf("parsing route cache %s: %w", path, err)
+		}
+		var ok bool
+		d, ok = rc.Roles[role]
+		if !ok || d == nil {
+			return fmt.Errorf("no cached decision for role=%s", role)
+		}
+		// A cache created before credential redaction may contain a value. Scrub it
+		// before any caller can render the decision.
+		d.Env = redactedEnv(d.Env)
+		return nil
+	})
+	return d, err
+}
+
+func withRouteCacheLock(path string, exclusive bool, fn func() error) error {
+	lockPath := path + ".lock"
+	f, err := os.OpenFile(lockPath, os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		return err
 	}
-	var rc routeCache
-	if err := json.Unmarshal(b, &rc); err != nil {
-		return nil, fmt.Errorf("parsing route cache %s: %w", path, err)
+	defer f.Close()
+	if err := f.Chmod(0o600); err != nil {
+		return err
 	}
-	d, ok := rc.Roles[role]
-	if !ok || d == nil {
-		return nil, fmt.Errorf("no cached decision for role=%s", role)
+	mode := syscall.LOCK_SH
+	if exclusive {
+		mode = syscall.LOCK_EX
 	}
-	// A cache created before credential redaction may contain a value. Scrub it
-	// before any caller can render the decision.
-	d.Env = redactedEnv(d.Env)
-	return d, nil
+	if err := syscall.Flock(int(f.Fd()), mode); err != nil {
+		return err
+	}
+	defer syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	return fn()
 }
 
 func redactedEnv(env map[string]string) map[string]string {

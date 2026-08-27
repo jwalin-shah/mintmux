@@ -288,7 +288,8 @@ private permissions.
 ### Router logic
 
 ```
-1. If --offline: return last-known-good from ~/.cache/mm/route-cache.json
+1. If --offline: return last-known-good from ~/.cache/mm/route-cache.json,
+   under a private advisory lock; revalidate inherited API-key credentials
 
 2. Read subscription registry (~/.config/mm/subscriptions.json)
    → which providers, models, tiers, rate limits
