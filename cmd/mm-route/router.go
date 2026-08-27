@@ -165,7 +165,9 @@ func Route(req Request, paths Paths) (*Decision, error) {
 	}
 
 	// Step 10: cache the decision for --offline use.
-	_ = writeCache(paths.RouteCache, req.Role, d)
+	if err := writeCache(paths.RouteCache, req.Role, d); err != nil {
+		return nil, fmt.Errorf("persist route decision: %w", err)
+	}
 
 	if rlErr == nil {
 		_ = rlf.recordRequest(primary.Provider, time.Now())
@@ -474,10 +476,14 @@ func writeCache(path, role string, d *Decision) error {
 	return withRouteCacheLock(path, true, func() error {
 		rc := routeCache{Roles: map[string]*Decision{}}
 		if b, err := os.ReadFile(path); err == nil {
-			_ = json.Unmarshal(b, &rc)
+			if err := json.Unmarshal(b, &rc); err != nil {
+				return fmt.Errorf("parsing route cache %s: %w", path, err)
+			}
 			if rc.Roles == nil {
 				rc.Roles = map[string]*Decision{}
 			}
+		} else if !os.IsNotExist(err) {
+			return err
 		}
 		// Never persist a resolved credential, even if a caller constructs a
 		// Decision from an older or non-router code path. The cache stores only
