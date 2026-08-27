@@ -300,6 +300,35 @@ func TestOfflineScrubsLegacyCredential(t *testing.T) {
 	}
 }
 
+func TestConcurrentCacheWritesPreserveRoles(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "route-cache.json")
+	const writers = 12
+	var wg sync.WaitGroup
+	for i := 0; i < writers; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			role := fmt.Sprintf("role-%d", i)
+			decision := &Decision{Model: role, Provider: "test", AuthType: "oauth"}
+			if err := writeCache(path, role, decision); err != nil {
+				t.Errorf("write %s: %v", role, err)
+			}
+		}(i)
+	}
+	wg.Wait()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cache routeCache
+	if err := json.Unmarshal(b, &cache); err != nil {
+		t.Fatalf("cache is not valid JSON: %v", err)
+	}
+	if got := len(cache.Roles); got != writers {
+		t.Fatalf("concurrent cache writes preserved %d roles, want %d", got, writers)
+	}
+}
+
 func TestAllExhaustedReturnsError(t *testing.T) {
 	// A registry whose only provider doesn't support the requested role.
 	dir := t.TempDir()
