@@ -503,6 +503,43 @@ func TestInvalidQuotaTimestampFailsClosed(t *testing.T) {
 	}
 }
 
+func TestLiveQuotaPersistenceFailureFailsClosed(t *testing.T) {
+	dir := t.TempDir()
+	blockedParent := filepath.Join(dir, "not-a-directory")
+	if err := os.WriteFile(blockedParent, []byte("file"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cachePath := filepath.Join(blockedParent, "quota.json")
+	quotaFetch = func() ([]byte, error) {
+		return []byte(`{"timestamp":"` + time.Now().UTC().Format(time.RFC3339) + `","providers":{"tokenrouter":{"used_pct":10}}}`), nil
+	}
+	defer func() { quotaFetch = runQuotaLive }()
+
+	st := LoadQuota(cachePath)
+	if st.Found {
+		t.Fatal("quota must be unavailable when the fresh snapshot cannot be persisted")
+	}
+	if _, err := os.Stat(cachePath); err == nil {
+		t.Fatal("failed persistence should not leave a cache file")
+	}
+}
+
+func TestInvalidLiveQuotaIsNotCached(t *testing.T) {
+	cachePath := filepath.Join(t.TempDir(), "quota.json")
+	quotaFetch = func() ([]byte, error) {
+		return []byte(`{"timestamp":"` + time.Now().UTC().Format(time.RFC3339) + `","providers":{}}`), nil
+	}
+	defer func() { quotaFetch = runQuotaLive }()
+
+	st := LoadQuota(cachePath)
+	if st.Found {
+		t.Fatal("invalid live quota must not be accepted")
+	}
+	if _, err := os.Stat(cachePath); err == nil {
+		t.Fatal("invalid live quota should not be cached")
+	}
+}
+
 func TestRecent429SkipsProvider(t *testing.T) {
 	p := testPaths(t)
 	// Inject a recent 429 for pioneer into the shared state file.

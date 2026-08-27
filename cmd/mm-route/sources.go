@@ -215,12 +215,21 @@ func LoadQuota(cachePath string) QuotaState {
 		return QuotaState{Found: false}
 	}
 
-	writeQuotaCache(cachePath, b) // best-effort; warms the fast path
 	snap, ok := parseSnapshot(b)
 	if !ok {
 		return QuotaState{Found: false}
 	}
-	return snap.toState()
+	st := snap.toState()
+	if st.Stale {
+		// Do not replace a usable cache with a live response that cannot
+		// establish freshness. Route will fail closed on this state.
+		return st
+	}
+	if err := writeQuotaCache(cachePath, b); err != nil {
+		fmt.Fprintf(os.Stderr, "mm-route: live quota snapshot was not persisted (%v); excluding all providers\n", err)
+		return QuotaState{Found: false}
+	}
+	return st
 }
 
 // runQuotaLive invokes `quota --json` and returns its stdout.
@@ -232,28 +241,37 @@ func runQuotaLive() ([]byte, error) {
 	return out, nil
 }
 
-// writeQuotaCache atomically writes the quota JSON to the cache path.
-func writeQuotaCache(path string, b []byte) {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return
+// writeQuotaCache atomically and durably writes the quota JSON to the cache
+// path. Callers must treat an error as a failed persistence boundary.
+func writeQuotaCache(path string, b []byte) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return fmt.Errorf("create quota cache directory: %w", err)
 	}
 	tmp, err := os.CreateTemp(filepath.Dir(path), ".quota-cache-*.tmp")
 	if err != nil {
-		return
+		return fmt.Errorf("create quota cache temp file: %w", err)
 	}
 	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if err := tmp.Chmod(0o600); err != nil {
+		tmp.Close()
+		return fmt.Errorf("set quota cache temp permissions: %w", err)
+	}
 	if _, err := tmp.Write(b); err != nil {
 		tmp.Close()
-		os.Remove(tmpName)
-		return
+		return fmt.Errorf("write quota cache temp file: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return fmt.Errorf("sync quota cache temp file: %w", err)
 	}
 	if err := tmp.Close(); err != nil {
-		os.Remove(tmpName)
-		return
+		return fmt.Errorf("close quota cache temp file: %w", err)
 	}
 	if err := os.Rename(tmpName, path); err != nil {
-		os.Remove(tmpName)
+		return fmt.Errorf("replace quota cache: %w", err)
 	}
+	return nil
 }
 
 // quotaSnapshot is the `quota --json` output: a single object with a top-level
