@@ -617,7 +617,8 @@ func inspectRegistry(home, path string) doctorReport {
 			}
 			switch p.Type {
 			case "api_key":
-				_, entry.CredentialPresent = os.LookupEnv(p.KeyEnv)
+				value, ok := os.LookupEnv(p.KeyEnv)
+				entry.CredentialPresent = ok && strings.TrimSpace(value) != ""
 				if !entry.CredentialPresent {
 					entry.Issues = append(entry.Issues, "referenced credential is not present in this process")
 				}

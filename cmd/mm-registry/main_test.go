@@ -377,6 +377,28 @@ func TestInspectRegistryProviderReadinessDoesNotExposeCredential(t *testing.T) {
 	}
 }
 
+func TestInspectRegistryBlankCredentialIsNotReady(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("TEST_PROVIDER_KEY", "   ")
+	path := filepath.Join(home, ".config", "mm", "subscriptions.json")
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	body := `{"providers":{"test":{"type":"api_key","key_env":"TEST_PROVIDER_KEY","available_models":{"model":{}},"tiers":["plan"]}}}`
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	report := inspectRegistry(home, path)
+	if len(report.Providers) != 1 {
+		t.Fatalf("got providers = %+v, want one", report.Providers)
+	}
+	provider := report.Providers[0]
+	if provider.CredentialPresent || provider.Ready {
+		t.Fatalf("blank credential was treated as ready: %+v", provider)
+	}
+}
+
 func TestConfiguredModelRefsAreHintsOnly(t *testing.T) {
 	home := t.TempDir()
 	configDir := filepath.Join(home, ".config", "opencode")
