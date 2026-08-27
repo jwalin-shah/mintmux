@@ -31,10 +31,10 @@ type Decision struct {
 	ThinkingBudget int               `json:"thinking_budget"`
 	CostEstimate   CostEstimate      `json:"cost_estimate"`
 	RateLimit      RateLimitInfo     `json:"rate_limit"`
-	// Warning is non-empty when the router proceeded despite a soft problem
-	// (e.g. stale quota). Emitted to stderr, not part of the JSON contract on
-	// stdout; kept here so the cache preserves it. Tagged "-" so it never
-	// pollutes the stdout JSON object.
+	// Warning is non-empty when the router proceeds despite a non-fatal soft
+	// problem. Stale or invalid quota is fatal and never becomes a warning.
+	// Emitted to stderr, not part of the JSON contract on stdout; kept here so
+	// the cache preserves it. Tagged "-" so it never pollutes stdout JSON.
 	Warning string `json:"-"`
 }
 
