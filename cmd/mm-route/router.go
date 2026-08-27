@@ -97,6 +97,9 @@ func Route(req Request, paths Paths) (*Decision, error) {
 
 	// Step 3: read quota state; unknown quota excludes the provider.
 	quota := LoadQuota(paths.QuotaCache)
+	if quota.Stale {
+		return nil, fmt.Errorf("quota snapshot is stale or has an invalid timestamp; refresh quota before routing")
+	}
 
 	tier, ok := tiers[req.Role]
 	if !ok {
@@ -154,11 +157,6 @@ func Route(req Request, paths Paths) (*Decision, error) {
 		ThinkingBudget: tier.ThinkingBudget,
 		CostEstimate:   costEstimate(tier, primary),
 		RateLimit:      rl,
-	}
-
-	// Failure mode: stale quota => warn but proceed (DESIGN §3).
-	if quota.Found && quota.Stale {
-		d.Warning = fmt.Sprintf("quota snapshot is %s stale (>1h); proceeding on cached data", quota.Age.Round(time.Minute))
 	}
 
 	// Step 10: cache the decision for --offline use.

@@ -294,6 +294,10 @@ func (s quotaSnapshot) toState() QuotaState {
 		if st.Age > staleThreshold {
 			st.Stale = true
 		}
+	} else {
+		// A quota snapshot without a trustworthy timestamp cannot establish
+		// freshness, so routing must fail closed.
+		st.Stale = true
 	}
 
 	for name, raw := range s.Providers {

@@ -312,7 +312,7 @@ func TestQuotaFilterExcludesLowQuota(t *testing.T) {
 	}
 }
 
-func TestStaleQuotaWarnsButProceeds(t *testing.T) {
+func TestStaleQuotaFailsClosed(t *testing.T) {
 	p := testPaths(t)
 	// Force live fetch to fail so the stale cache path is taken.
 	quotaFetch = func() ([]byte, error) { return nil, fmt.Errorf("no quota binary") }
@@ -322,12 +322,32 @@ func TestStaleQuotaWarnsButProceeds(t *testing.T) {
 	qf := filepath.Join(t.TempDir(), "quota.json")
 	os.WriteFile(qf, []byte(quota), 0o644)
 	p.QuotaCache = qf
-	d, err := Route(Request{Role: RolePlan}, p)
-	if err != nil {
+	_, err := Route(Request{Role: RolePlan}, p)
+	if err == nil {
+		t.Fatal("stale quota must not produce a route")
+	}
+	if want := "quota snapshot is stale or has an invalid timestamp"; !contains(err.Error(), want) {
+		t.Fatalf("error = %q, want substring %q", err.Error(), want)
+	}
+}
+
+func TestInvalidQuotaTimestampFailsClosed(t *testing.T) {
+	p := testPaths(t)
+	quotaFetch = func() ([]byte, error) { return nil, fmt.Errorf("no quota binary") }
+	defer func() { quotaFetch = runQuotaLive }()
+	quota := `{"timestamp":"not-a-timestamp",
+  "providers":{"pioneer":{"remaining_credits":9000,"credit_limit":10000}}}`
+	qf := filepath.Join(t.TempDir(), "quota.json")
+	if err := os.WriteFile(qf, []byte(quota), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if d.Warning == "" {
-		t.Fatal("stale quota should produce a warning")
+	p.QuotaCache = qf
+	_, err := Route(Request{Role: RolePlan}, p)
+	if err == nil {
+		t.Fatal("invalid quota timestamp must not produce a route")
+	}
+	if want := "quota snapshot is stale or has an invalid timestamp"; !contains(err.Error(), want) {
+		t.Fatalf("error = %q, want substring %q", err.Error(), want)
 	}
 }
 
