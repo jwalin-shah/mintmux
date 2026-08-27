@@ -269,7 +269,7 @@ func TestDetectOpencodePresent(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(authPath), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(authPath, []byte("{}"), 0o600); err != nil {
+	if err := os.WriteFile(authPath, []byte(`{"openai":{}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -285,6 +285,25 @@ func TestDetectOpencodePresent(t *testing.T) {
 	}
 	if !found {
 		t.Errorf("expected chatgpt_plus detection, got %v", dets)
+	}
+	for _, d := range dets {
+		if d.Provider == "copilot" {
+			t.Fatal("copilot was inferred without a copilot auth section")
+		}
+	}
+}
+
+func TestDetectDoesNotInferProviderFromEmptyAuthFile(t *testing.T) {
+	home := t.TempDir()
+	authPath := filepath.Join(home, ".local", "share", "opencode", "auth.json")
+	if err := os.MkdirAll(filepath.Dir(authPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(authPath, []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if dets := detect(home); len(dets) != 0 {
+		t.Fatalf("empty auth file produced unverified detections: %v", dets)
 	}
 }
 
@@ -312,7 +331,7 @@ func TestInspectRegistryMissingReportsDetectionsWithoutSecrets(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(authPath), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(authPath, []byte("{}"), 0o600); err != nil {
+	if err := os.WriteFile(authPath, []byte(`{"openai":{}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
