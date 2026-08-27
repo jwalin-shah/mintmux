@@ -79,6 +79,12 @@ const testRegistry = `{
 // (no shell-out to the live `quota` command).
 func testPaths(t *testing.T) Paths {
 	t.Helper()
+	// Test-only sentinels make API-key providers eligible without ever using a
+	// real credential. Production routing still requires a non-empty variable.
+	t.Setenv("TOKENROUTER_API_KEY", "test-tokenrouter-key")
+	t.Setenv("PIONEER_API_KEY", "test-pioneer-key")
+	t.Setenv("FIREWORKS_API_KEY", "test-fireworks-key")
+	t.Setenv("ANTHROPIC_API_KEY", "test-anthropic-key")
 	dir := t.TempDir()
 	sub := filepath.Join(dir, "subscriptions.json")
 	if err := os.WriteFile(sub, []byte(testRegistry), 0o644); err != nil {
@@ -160,6 +166,8 @@ func TestImplementSkipsUnverifiedSubscription(t *testing.T) {
 
 func TestImplementPaidRankingByTotalCost(t *testing.T) {
 	// Build a registry where only paid implement providers exist.
+	t.Setenv("TOKENROUTER_API_KEY", "test-tokenrouter-key")
+	t.Setenv("FIREWORKS_API_KEY", "test-fireworks-key")
 	dir := t.TempDir()
 	reg := `{"providers":{
 	  "tokenrouter":{"type":"api_key","key_env":"TOKENROUTER_API_KEY",
@@ -309,6 +317,18 @@ func TestQuotaFilterExcludesLowQuota(t *testing.T) {
 	}
 	if d.Provider == "pioneer" {
 		t.Fatalf("pioneer at 2%% quota should be filtered, got %s", d.Provider)
+	}
+}
+
+func TestMissingAPIKeyExcludesProvider(t *testing.T) {
+	p := testPaths(t)
+	t.Setenv("PIONEER_API_KEY", "")
+	d, err := Route(Request{Role: RolePlan}, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Provider == "pioneer" {
+		t.Fatalf("provider with missing key must be excluded, got %s", d.Provider)
 	}
 }
 
