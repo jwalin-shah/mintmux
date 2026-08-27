@@ -16,6 +16,7 @@
 //	                [--harness=opencode,omp] [--rpm=N]         append/update a provider
 //	mm-registry remove --provider=NAME                        delete a provider
 //	mm-registry detect                                        report inferable providers
+//	mm-registry doctor [--json]                               report routing prerequisites without secrets
 //
 // Exit codes: 0 = OK, 1 = runtime/IO error, 2 = usage error.
 package main
@@ -119,6 +120,8 @@ func main() {
 		runRemove(args)
 	case "detect":
 		runDetect(args)
+	case "doctor":
+		runDoctor(args)
 	case "-h", "--help", "help":
 		usage()
 	default:
@@ -130,7 +133,7 @@ func main() {
 
 func usage() {
 	fmt.Fprintln(os.Stderr, "usage: mm-registry <subcommand> [args]")
-	fmt.Fprintln(os.Stderr, "subcommands: list, add, remove, detect")
+	fmt.Fprintln(os.Stderr, "subcommands: list, add, remove, detect, doctor")
 }
 
 // --- path handling -------------------------------------------------------
@@ -502,6 +505,171 @@ type detection struct {
 	Provider string `json:"provider"`
 	Source   string `json:"source"`
 	Reason   string `json:"reason"`
+}
+
+// doctorProvider reports routing prerequisites without reading or emitting
+// secret values. Authenticated session inference is deliberately separate from
+// registry configuration: a configured provider is not automatically usable.
+type doctorProvider struct {
+	Provider          string   `json:"provider"`
+	Type              string   `json:"type"`
+	Ready             bool     `json:"ready"`
+	Models            int      `json:"models"`
+	Tiers             []string `json:"tiers,omitempty"`
+	AuthInferred      bool     `json:"auth_inferred"`
+	CredentialPresent bool     `json:"credential_present,omitempty"`
+	Issues            []string `json:"issues,omitempty"`
+}
+
+type doctorReport struct {
+	RegistryPath  string           `json:"registry_path"`
+	RegistryState string           `json:"registry_state"`
+	RegistryError string           `json:"registry_error,omitempty"`
+	Detections    []detection      `json:"detections,omitempty"`
+	Providers     []doctorProvider `json:"providers,omitempty"`
+	Issues        []string         `json:"issues,omitempty"`
+	NextSteps     []string         `json:"next_steps,omitempty"`
+}
+
+func runDoctor(args []string) {
+	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
+	asJSON := fs.Bool("json", false, "emit the prerequisite report as JSON")
+	if err := fs.Parse(args); err != nil {
+		os.Exit(2)
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		os.Exit(1)
+	}
+	path := filepath.Join(home, ".config", "mm", "subscriptions.json")
+	report := inspectRegistry(home, path)
+
+	if *asJSON {
+		out, err := json.MarshalIndent(report, "", "  ")
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "error:", err)
+			os.Exit(1)
+		}
+		fmt.Println(string(out))
+	} else {
+		printDoctor(report)
+	}
+	if len(report.Issues) > 0 {
+		os.Exit(1)
+	}
+}
+
+func inspectRegistry(home, path string) doctorReport {
+	report := doctorReport{
+		RegistryPath:  path,
+		RegistryState: "missing",
+		Detections:    detect(home),
+	}
+	if _, err := os.Stat(path); err == nil {
+		report.RegistryState = "valid"
+	} else if !os.IsNotExist(err) {
+		report.RegistryState = "unreadable"
+		report.RegistryError = err.Error()
+		report.Issues = append(report.Issues, "registry cannot be inspected")
+	}
+
+	reg, err := loadRegistry(path)
+	if err != nil {
+		report.RegistryState = "invalid"
+		report.RegistryError = err.Error()
+		report.Issues = append(report.Issues, "registry is invalid")
+	} else if report.RegistryState == "missing" {
+		report.Issues = append(report.Issues, "registry is missing")
+	}
+
+	detected := make(map[string]bool, len(report.Detections))
+	for _, d := range report.Detections {
+		detected[d.Provider] = true
+	}
+	if err == nil {
+		names := make([]string, 0, len(reg.Providers))
+		for name := range reg.Providers {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			p := reg.Providers[name]
+			entry := doctorProvider{
+				Provider:     name,
+				Type:         p.Type,
+				Models:       len(p.AvailableModels),
+				Tiers:        append([]string(nil), p.Tiers...),
+				AuthInferred: detected[name],
+			}
+			if len(p.AvailableModels) == 0 {
+				entry.Issues = append(entry.Issues, "no model metadata registered")
+			}
+			if len(p.Tiers) == 0 {
+				entry.Issues = append(entry.Issues, "no routing tiers registered")
+			}
+			switch p.Type {
+			case "api_key":
+				_, entry.CredentialPresent = os.LookupEnv(p.KeyEnv)
+				if !entry.CredentialPresent {
+					entry.Issues = append(entry.Issues, "referenced credential is not present in this process")
+				}
+			case "oauth":
+				if !entry.AuthInferred {
+					entry.Issues = append(entry.Issues, "no local OAuth session was inferred")
+				}
+			}
+			entry.Ready = len(entry.Issues) == 0
+			if !entry.Ready {
+				report.Issues = append(report.Issues, fmt.Sprintf("provider %q is not ready", name))
+			}
+			report.Providers = append(report.Providers, entry)
+		}
+	}
+
+	if len(report.Detections) > 0 && len(report.Providers) == 0 {
+		report.NextSteps = append(report.NextSteps, "review detected sessions and register only exact, verified model metadata with mm-registry add")
+	}
+	if report.RegistryState == "missing" {
+		report.NextSteps = append(report.NextSteps, "create the registry only after the provider session, model IDs, tiers, and quota source are verified")
+	}
+	if len(report.Issues) > 0 {
+		report.NextSteps = append(report.NextSteps, "refresh the approved secret/quota boundaries before routing; this report never reads secret values")
+	}
+	return report
+}
+
+func printDoctor(report doctorReport) {
+	fmt.Println("provider registry doctor")
+	fmt.Printf("registry: %s (%s)\n", report.RegistryState, report.RegistryPath)
+	if report.RegistryError != "" {
+		fmt.Printf("registry error: %s\n", report.RegistryError)
+	}
+	if len(report.Detections) > 0 {
+		fmt.Println("inferred sessions:")
+		for _, d := range report.Detections {
+			fmt.Printf("  %-18s %s\n", d.Provider, d.Reason)
+		}
+	}
+	if len(report.Providers) > 0 {
+		fmt.Println("configured providers:")
+		for _, p := range report.Providers {
+			state := "not ready"
+			if p.Ready {
+				state = "ready"
+			}
+			fmt.Printf("  %-18s %-8s %-10s models=%d tiers=%d\n", p.Provider, p.Type, state, p.Models, len(p.Tiers))
+			for _, issue := range p.Issues {
+				fmt.Printf("    - %s\n", issue)
+			}
+		}
+	}
+	for _, issue := range report.Issues {
+		fmt.Printf("issue: %s\n", issue)
+	}
+	for _, next := range report.NextSteps {
+		fmt.Printf("next: %s\n", next)
+	}
 }
 
 func runDetect(args []string) {
