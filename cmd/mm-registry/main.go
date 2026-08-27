@@ -712,22 +712,18 @@ func detect(home string) []detection {
 
 	opencodeAuth := filepath.Join(home, ".local", "share", "opencode", "auth.json")
 	if fileExists(opencodeAuth) {
-		out = append(out, detection{
-			Provider: "chatgpt_plus",
-			Source:   opencodeAuth,
-			Reason:   "opencode oauth session present",
-		})
-		if copilotDetected(opencodeAuth) {
+		if authSectionDetected(opencodeAuth, "openai") {
+			out = append(out, detection{
+				Provider: "chatgpt_plus",
+				Source:   opencodeAuth,
+				Reason:   "opencode auth.json contains an openai session",
+			})
+		}
+		if authSectionDetected(opencodeAuth, "copilot") {
 			out = append(out, detection{
 				Provider: "copilot",
 				Source:   opencodeAuth,
 				Reason:   "opencode auth.json contains copilot session",
-			})
-		} else {
-			out = append(out, detection{
-				Provider: "copilot",
-				Source:   opencodeAuth,
-				Reason:   "opencode may hold a copilot oauth session (cannot verify without parsing auth.json)",
 			})
 		}
 	}
@@ -744,9 +740,10 @@ func detect(home string) []detection {
 	return out
 }
 
-// copilotDetected returns true if the opencode auth.json can be parsed and
-// contains a "copilot" section.
-func copilotDetected(path string) bool {
+// authSectionDetected returns true only when the auth file parses and contains
+// the requested provider section. File presence alone is not evidence of a
+// provider session.
+func authSectionDetected(path, provider string) bool {
 	b, err := os.ReadFile(path)
 	if err != nil {
 		return false
@@ -755,7 +752,7 @@ func copilotDetected(path string) bool {
 	if err := json.Unmarshal(b, &m); err != nil {
 		return false
 	}
-	_, ok := m["copilot"]
+	_, ok := m[provider]
 	return ok
 }
 
