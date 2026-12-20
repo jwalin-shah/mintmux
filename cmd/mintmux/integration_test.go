@@ -149,6 +149,274 @@ func TestMintmux_EndToEnd(t *testing.T) {
 	}
 }
 
+// TestMintmux_CaptureSend exercises the full capture/send flow over the wire
+// against a real mintmux binary. Five subtests cover the acceptance criteria:
+// capture scrollback, send delivery, nonexistent pane error, closed session
+// error, and a send-then-capture round-trip.
+func TestMintmux_CaptureSend(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test; skipped in -short mode")
+	}
+
+	bin := buildBinary(t)
+	sock := filepath.Join(t.TempDir(), "mintmux.sock")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, "-sock", sock)
+	cmd.Stderr = os.Stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start mintmux: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = cmd.Process.Signal(syscall.SIGTERM)
+		_ = cmd.Wait()
+	})
+
+	if err := waitForSocket(sock, 5*time.Second); err != nil {
+		t.Fatalf("server never opened %q: %v", sock, err)
+	}
+
+	conn, err := net.Dial("unix", sock)
+	if err != nil {
+		t.Fatalf("dial %q: %v", sock, err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+
+	fr := proto.NewFrame(conn)
+
+	// Handshake once; all subtests share this connection.
+	mustSendCmd(t, fr, &proto.Cmd{V: proto.Version, Kind: "hello"})
+	ack := mustReadEvent(t, fr, 2*time.Second)
+	if ack.Kind != "ctrl_ack" || ack.Result != proto.ResultOK {
+		t.Fatalf("hello ack: kind=%q result=%q", ack.Kind, ack.Result)
+	}
+
+	// --- Subtests -------------------------------------------------------
+
+	// 1. capture returns current scrollback.
+	t.Run("capture_returns_scrollback", func(t *testing.T) {
+		const sess = "cap_scroll"
+		mustSendCmd(t, fr, &proto.Cmd{
+			V: proto.Version, Kind: "new_session", Session: sess,
+			Cmd: `sh -c "echo CAP_A && echo CAP_B"`,
+		})
+		ack := mustReadEvent(t, fr, 5*time.Second)
+		if ack.Result != proto.ResultOK {
+			t.Fatalf("new_session: %s", ack.Result)
+		}
+		paneID := ack.Pane
+
+		// Give the spawned shell time to write into the pane.
+		time.Sleep(300 * time.Millisecond)
+
+		mustSendCmd(t, fr, &proto.Cmd{
+			V: proto.Version, Kind: "capture_pane", Pane: paneID,
+		})
+
+		// capture_pane sends a "capture" event then a ctrl_ack.
+		var capData []byte
+		for i := 0; i < 10; i++ {
+			ev := mustReadEvent(t, fr, 3*time.Second)
+			if ev.Kind == "capture" {
+				capData = ev.Data
+			}
+			if ev.Kind == "ctrl_ack" {
+				if ev.Result != proto.ResultOK {
+					t.Fatalf("capture_pane ack: %s", ev.Result)
+				}
+				break
+			}
+		}
+
+		if !bytes.Contains(capData, []byte("CAP_A")) {
+			t.Errorf("scrollback missing CAP_A: %q", string(capData))
+		}
+		if !bytes.Contains(capData, []byte("CAP_B")) {
+			t.Errorf("scrollback missing CAP_B: %q", string(capData))
+		}
+
+		// Cleanup.
+		mustSendCmd(t, fr, &proto.Cmd{V: proto.Version, Kind: "kill_session", Session: sess})
+		_ = mustReadEvent(t, fr, 3*time.Second)
+	})
+
+	// 2. send delivers input to a live pane.
+	t.Run("send_delivers_input", func(t *testing.T) {
+		const sess = "send_live"
+		const payload = "SEND_LIVE_TEST\n"
+
+		mustSendCmd(t, fr, &proto.Cmd{
+			V: proto.Version, Kind: "new_session", Session: sess,
+			Cmd: "/bin/cat",
+		})
+		ack := mustReadEvent(t, fr, 5*time.Second)
+		if ack.Result != proto.ResultOK {
+			t.Fatalf("new_session: %s", ack.Result)
+		}
+		paneID := ack.Pane
+
+		// Subscribe so we receive out events.
+		mustSendCmd(t, fr, &proto.Cmd{V: proto.Version, Kind: "subscribe", Pane: paneID})
+		ack = mustReadEvent(t, fr, 2*time.Second)
+		if ack.Result != proto.ResultOK {
+			t.Fatalf("subscribe: %s", ack.Result)
+		}
+
+		// Send payload into the cat pane.
+		mustSendCmd(t, fr, &proto.Cmd{
+			V: proto.Version, Kind: "send", Pane: paneID,
+			Data: []byte(payload),
+		})
+		ack = mustReadEvent(t, fr, 2*time.Second)
+		if ack.Kind != "ctrl_ack" || ack.Result != proto.ResultOK {
+			t.Fatalf("send ack: kind=%q result=%q", ack.Kind, ack.Result)
+		}
+
+		// Read events until we see the echo in an "out" event.
+		found := false
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			ev, err := readEventDeadline(fr, time.Until(deadline))
+			if err != nil {
+				t.Fatalf("read: %v", err)
+			}
+			if ev.Kind == "out" && bytes.Contains(ev.Data, []byte("SEND_LIVE_TEST")) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Error("sent payload not echoed back in out event")
+		}
+
+		// Cleanup.
+		mustSendCmd(t, fr, &proto.Cmd{V: proto.Version, Kind: "kill_session", Session: sess})
+		_ = mustReadEvent(t, fr, 3*time.Second)
+	})
+
+	// 3. capture on a nonexistent pane errors cleanly.
+	t.Run("capture_nonexistent_pane", func(t *testing.T) {
+		mustSendCmd(t, fr, &proto.Cmd{
+			V: proto.Version, Kind: "capture_pane", Pane: 99999,
+		})
+		ack := mustReadEvent(t, fr, 2*time.Second)
+		if ack.Kind != "ctrl_ack" || ack.Result != proto.ResultENOENT {
+			t.Errorf("expected ENOENT for nonexistent pane, got kind=%q result=%q", ack.Kind, ack.Result)
+		}
+	})
+
+	// 4. send to a closed session errors cleanly.
+	t.Run("send_closed_session", func(t *testing.T) {
+		const sess = "closed_sess"
+		mustSendCmd(t, fr, &proto.Cmd{
+			V: proto.Version, Kind: "new_session", Session: sess,
+			Cmd: "/bin/cat",
+		})
+		ack := mustReadEvent(t, fr, 5*time.Second)
+		if ack.Result != proto.ResultOK {
+			t.Fatalf("new_session: %s", ack.Result)
+		}
+		paneID := ack.Pane
+
+		// Kill the session — this unregisters the pane.
+		mustSendCmd(t, fr, &proto.Cmd{V: proto.Version, Kind: "kill_session", Session: sess})
+		ack = mustReadEvent(t, fr, 3*time.Second)
+		if ack.Result != proto.ResultOK {
+			t.Fatalf("kill_session: %s", ack.Result)
+		}
+
+		// Send to the now-unregistered pane must return ENOENT.
+		mustSendCmd(t, fr, &proto.Cmd{
+			V: proto.Version, Kind: "send", Pane: paneID,
+			Data: []byte("should fail\n"),
+		})
+		ack = mustReadEvent(t, fr, 2*time.Second)
+		if ack.Kind != "ctrl_ack" || ack.Result != proto.ResultENOENT {
+			t.Errorf("expected ENOENT for closed session send, got kind=%q result=%q", ack.Kind, ack.Result)
+		}
+	})
+
+	// 5. round-trip: send text into a pane, then capture confirms the input
+	//    appears in the scrollback.
+	t.Run("send_then_capture_roundtrip", func(t *testing.T) {
+		const sess = "roundtrip"
+		const payload = "ROUNDTRIP_MARKER\n"
+
+		mustSendCmd(t, fr, &proto.Cmd{
+			V: proto.Version, Kind: "new_session", Session: sess,
+			Cmd: "/bin/cat",
+		})
+		ack := mustReadEvent(t, fr, 5*time.Second)
+		if ack.Result != proto.ResultOK {
+			t.Fatalf("new_session: %s", ack.Result)
+		}
+		paneID := ack.Pane
+
+		// Subscribe to receive out events.
+		mustSendCmd(t, fr, &proto.Cmd{V: proto.Version, Kind: "subscribe", Pane: paneID})
+		ack = mustReadEvent(t, fr, 2*time.Second)
+		if ack.Result != proto.ResultOK {
+			t.Fatalf("subscribe: %s", ack.Result)
+		}
+
+		// Send text.
+		mustSendCmd(t, fr, &proto.Cmd{
+			V: proto.Version, Kind: "send", Pane: paneID,
+			Data: []byte(payload),
+		})
+		ack = mustReadEvent(t, fr, 2*time.Second)
+		if ack.Kind != "ctrl_ack" || ack.Result != proto.ResultOK {
+			t.Fatalf("send ack: kind=%q result=%q", ack.Kind, ack.Result)
+		}
+
+		// Wait for the echo to appear in an out event (proves the send
+		// was delivered and echoed by cat).
+		sawEcho := false
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) && !sawEcho {
+			ev, err := readEventDeadline(fr, time.Until(deadline))
+			if err != nil {
+				t.Fatalf("read: %v", err)
+			}
+			if ev.Kind == "out" && bytes.Contains(ev.Data, []byte("ROUNDTRIP_MARKER")) {
+				sawEcho = true
+			}
+		}
+		if !sawEcho {
+			t.Fatal("sent text was never echoed back")
+		}
+
+		// Now capture the pane's scrollback — the sent text should be there.
+		mustSendCmd(t, fr, &proto.Cmd{
+			V: proto.Version, Kind: "capture_pane", Pane: paneID,
+		})
+
+		var capData []byte
+		for i := 0; i < 10; i++ {
+			ev := mustReadEvent(t, fr, 3*time.Second)
+			if ev.Kind == "capture" {
+				capData = ev.Data
+			}
+			if ev.Kind == "ctrl_ack" {
+				if ev.Result != proto.ResultOK {
+					t.Fatalf("capture_pane ack: %s", ev.Result)
+				}
+				break
+			}
+		}
+
+		if !bytes.Contains(capData, []byte("ROUNDTRIP_MARKER")) {
+			t.Errorf("round-trip failed: scrollback missing sent text. got %d bytes: %q",
+				len(capData), string(capData))
+		}
+
+		// Cleanup.
+		mustSendCmd(t, fr, &proto.Cmd{V: proto.Version, Kind: "kill_session", Session: sess})
+		_ = mustReadEvent(t, fr, 3*time.Second)
+	})
+}
+
 // buildBinary compiles cmd/mintmux into a temp file and returns its path.
 // Building from source — rather than reusing the working-tree binary —
 // guarantees the test exercises the same code as the current commit.
