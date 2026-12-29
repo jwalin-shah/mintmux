@@ -377,11 +377,21 @@ func (w *watcher) tail(p Provider, path string) {
 		return
 	}
 
-	scanner := bufio.NewScanner(f)
-	// Allow lines up to 4 MiB (assistant messages can be large).
-	scanner.Buffer(make([]byte, 4*1024*1024), 4*1024*1024)
-	for scanner.Scan() {
-		line := scanner.Text()
+	// Only complete (newline-terminated) lines are consumed. A line still being
+	// written at poll time is left at the offset and read whole on a later poll.
+	const maxLine = 4 * 1024 * 1024 // assistant messages can be large
+	r := bufio.NewReaderSize(f, 64*1024)
+	consumed := offset
+	for {
+		raw, err := r.ReadBytes('\n')
+		if err != nil { // io.EOF: tail has no newline yet; do not consume it
+			break
+		}
+		consumed += int64(len(raw))
+		if len(raw) > maxLine {
+			continue // oversized: skip, but advance past it
+		}
+		line := strings.TrimRight(string(raw), "\r\n")
 		if line == "" {
 			continue
 		}
@@ -389,11 +399,7 @@ func (w *watcher) tail(p Provider, path string) {
 			_ = w.enc.Encode(rec)
 		}
 	}
-
-	pos, err := f.Seek(0, io.SeekCurrent)
-	if err == nil {
-		w.offsets[path] = pos
-	}
+	w.offsets[path] = consumed
 }
 
 // -----------------------------------------------------------------------
